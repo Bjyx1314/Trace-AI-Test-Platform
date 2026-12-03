@@ -9,9 +9,13 @@ from sqlalchemy import select
 from sqlalchemy.orm.attributes import flag_modified
 from app.database import get_db
 from app.dependencies import get_current_user
-from app.models import TestCase, TestCaseLog, Project, TestResult, Execution, Defect, ReviewFeedback
-from app.schemas import TestCaseCreate, TestCaseOut, CaseReviewAction, BatchCaseReviewAction
+from app.models import TestCase, TestCaseLog, Project, Requirement, TestResult, Execution, Defect, ReviewFeedback
+from app.schemas import (
+    TestCaseCreate, TestCaseOut, CaseReviewAction, BatchCaseReviewAction,
+    AiTestCaseInput, AiTestCaseImportRequest, AiTestCaseImportResponse,
+)
 from app.agents.testcase_generator import normalize_covered_items
+from app.services import regression_flags
 
 router = APIRouter(prefix="/api/testcases", tags=["testcases"])
 logger = logging.getLogger(__name__)
@@ -106,8 +110,20 @@ async def _generate_case_id(db: AsyncSession, project: Project) -> str:
     return f"{prefix}{max_seq + 1:04d}"
 
 
-async def _build_case_out(db: AsyncSession, tc: TestCase) -> TestCaseOut:
+async def _build_case_out(
+    db: AsyncSession,
+    tc: TestCase,
+    requirement_titles: dict[str, str] | None = None,
+) -> TestCaseOut:
     out = TestCaseOut.model_validate(tc)
+    if tc.requirement_id:
+        if requirement_titles is not None:
+            out.requirement_title = requirement_titles.get(tc.requirement_id) or tc.requirement_name
+        else:
+            requirement = await db.get(Requirement, tc.requirement_id)
+            out.requirement_title = requirement.title if requirement else tc.requirement_name
+    else:
+        out.requirement_title = tc.requirement_name
     if tc.review_status == "pending_review" and tc.similar_case_id:
         similar = await db.get(TestCase, tc.similar_case_id)
         if similar:
@@ -116,14 +132,77 @@ async def _build_case_out(db: AsyncSession, tc: TestCase) -> TestCaseOut:
     return out
 
 
+async def _build_case_list_out(db: AsyncSession, cases: list[TestCase]) -> list[TestCaseOut]:
+    """批量补齐归属需求标题，避免用例列表逐行查询需求。"""
+    requirement_ids = {tc.requirement_id for tc in cases if tc.requirement_id}
+    titles: dict[str, str] = {}
+    if requirement_ids:
+        rows = (await db.execute(
+            select(Requirement.id, Requirement.title).where(Requirement.id.in_(requirement_ids))
+        )).all()
+        titles = {requirement_id: title for requirement_id, title in rows}
+    return [await _build_case_out(db, tc, titles) for tc in cases]
+
+
+def _ai_import_case_data(
+    case: AiTestCaseInput,
+    project: Project,
+    requirement_id: str | None,
+    requirement_name: str,
+) -> dict:
+    """把外部 AI 的精简描述转换为平台用例；刻意不生成 check_points/covered_items。"""
+    steps = [
+        {"seq": index, "action": step.action, "expected": step.expected}
+        for index, step in enumerate(case.steps, start=1)
+    ]
+    expected_result = case.expected_result or "\n".join(
+        step["expected"] for step in steps if step["expected"]
+    ) or None
+    return {
+        "project_id": project.id,
+        "requirement_id": requirement_id,
+        "requirement_name": requirement_name,
+        "product_line": project.product_line,
+        "title": case.title,
+        "priority": case.priority,
+        "case_type": case.case_type,
+        "modules": case.modules,
+        "platforms": case.platforms,
+        "preconditions": case.preconditions,
+        "steps": steps,
+        "expected_result": expected_result,
+        "reason": case.scenario,
+        "sources": ["ai_import"],
+        "risk_tags": [],
+        "covered_items": [],
+        "last_status": "not_run",
+        "script_status": "pending",
+        "in_library": True,
+    }
+
+
+async def _resolve_ai_import_project(db: AsyncSession, project_id: str | None) -> Project:
+    """AI 导入不暴露项目概念：未指定时使用与前端默认选择一致的最近项目。"""
+    if project_id:
+        project = await db.get(Project, project_id)
+    else:
+        project = (await db.execute(
+            select(Project).order_by(Project.created_at.desc()).limit(1)
+        )).scalar_one_or_none()
+    if not project:
+        raise HTTPException(404, "平台默认项目不存在，请联系管理员")
+    return project
+
+
 async def _do_review_action(db: AsyncSession, tc: TestCase, action: str, operator: str = "系统") -> None:
     """tc 是新生成的草稿用例(pending_review)。两种处理都落到"库中相似的老用例"上，
     并把老用例纳入当前需求的测试范围，最后丢弃新草稿；都会在老用例的操作记录里留痕：
     - keep(纳入本次测试)：直接复用老用例，不改其内容；
     - update_existing(更新用例库)：用新草稿内容更新老用例后再纳入。
+    - accept_new(保留为新用例)：与老用例只是标题像、验证点不同，新草稿转正，老用例不动。
     若找不到可关联的老用例，则退化为把新草稿转正为正式库用例。"""
     existing = await db.get(TestCase, tc.similar_case_id) if tc.similar_case_id else None
-    if not existing or existing.deleted_at is not None:
+    if action == "accept_new" or not existing or existing.deleted_at is not None:
         # 无可复用的老用例：新草稿转正
         tc.review_status = None
         tc.similar_case_id = None
@@ -142,6 +221,7 @@ async def _do_review_action(db: AsyncSession, tc: TestCase, action: str, operato
 
     # 纳入本次测试范围：把老用例挂到当前需求下（source_req_id 保留原始来源以存血缘）
     existing.requirement_id = tc.requirement_id
+    existing.requirement_name = tc.requirement_name
 
     op = "update" if action == "update_existing" else "reuse"
     note = (f"更新用例库并纳入本次测试（来源 {tc.source_req_id}，替换新生成草稿 {new_case_id}）"
@@ -160,6 +240,8 @@ def _tc_snapshot(tc: TestCase) -> dict:
     return {
         "case_id": tc.case_id,
         "title": tc.title,
+        "requirement_id": tc.requirement_id,
+        "requirement_name": tc.requirement_name,
         "priority": tc.priority,
         "case_type": tc.case_type,
         "modules": list(tc.modules or []),
@@ -231,7 +313,7 @@ async def list_testcases(
     if last_status:
         q = q.where(TestCase.last_status == last_status)
     cases = (await db.execute(q)).scalars().all()
-    return [await _build_case_out(db, tc) for tc in cases]
+    return await _build_case_list_out(db, cases)
 
 
 @router.get("/trash", response_model=list[TestCaseOut])
@@ -248,7 +330,7 @@ async def list_deleted_testcases(
     if project_id:
         q = q.where(TestCase.project_id == project_id)
     cases = (await db.execute(q)).scalars().all()
-    return [await _build_case_out(db, tc) for tc in cases]
+    return await _build_case_list_out(db, cases)
 
 
 @router.post("", response_model=TestCaseOut, status_code=201)
@@ -299,6 +381,67 @@ async def batch_review_cases(body: BatchCaseReviewAction, db: AsyncSession = Dep
 
 
 # ── 覆盖项 Review：增删改（挂 testcase 子资源，写 ReviewFeedback 留痕）─────────
+class RegressionFlagAction(BaseModel):
+    case_ids: list[str]
+    action: str  # clear=无需回归（清标记） / adjusted=已调整或无需调整（需调整 → 需回归）
+
+
+@router.post("/regression-flag", status_code=200)
+async def update_regression_flag(body: RegressionFlagAction, db: AsyncSession = Depends(get_db),
+                                 current_user: dict = Depends(get_current_user)):
+    """人工处理代码变更打的回归标记，操作记录留痕。"""
+    if body.action not in ("clear", "adjusted"):
+        raise HTTPException(400, "action 只能是 clear / adjusted")
+    operator = _operator_name(current_user)
+    count = 0
+    for cid in body.case_ids:
+        tc = await db.get(TestCase, cid)
+        if not tc or tc.deleted_at is not None:
+            continue
+        before = tc.regression_flag
+        done = regression_flags.clear(tc) if body.action == "clear" else regression_flags.mark_adjusted(tc)
+        if not done:
+            continue
+        snapshot = _tc_snapshot(tc)
+        snapshot["note"] = ("确认无需回归，清除回归标记" if body.action == "clear"
+                            else "确认预期无需调整/已调整，改为需回归") + f"（原标记 {before}）"
+        await _write_log(db, tc, "regression", snapshot, operator)
+        count += 1
+    await db.commit()
+    return {"status": "ok", "count": count}
+
+
+@router.get("/{tc_id}/regression-context")
+async def regression_context(tc_id: str, db: AsyncSession = Depends(get_db)):
+    """回归标记的来由：哪次代码变更、哪些场景命中了这条用例、变化前后是什么（供按变化调整用例）。"""
+    from app.models import ChangeImpactRecord
+    from app.services.impact_generation import impact_scenarios
+    tc = await db.get(TestCase, tc_id)
+    if not tc or tc.deleted_at is not None:
+        raise HTTPException(404, "TestCase not found")
+    out: dict = {"regression_flag": tc.regression_flag, "impact_id": tc.regression_impact_id, "scenarios": []}
+    rec = await db.get(ChangeImpactRecord, tc.regression_impact_id) if tc.regression_impact_id else None
+    if not rec:
+        return out
+    impact = rec.impact_json or {}
+    sources = {s["scenario_id"]: s for s in impact_scenarios(impact)}
+    for s in (impact.get("case_match") or {}).get("scenarios") or []:
+        hit = next((h for h in s.get("hits") or [] if h.get("case_uuid") == tc.id), None)
+        if not hit:
+            continue
+        src = (sources.get(s.get("scenario_id")) or {}).get("source") or {}
+        out["scenarios"].append({
+            "scenario_id": s.get("scenario_id"), "kind": s.get("kind"), "scenario": s.get("scenario"),
+            "hit_reason": hit.get("reason"),
+            "change_type": src.get("change_type"), "before": src.get("before"),
+            "after": src.get("after") or src.get("expected"), "risk": src.get("risk"),
+            "reason": src.get("reason"),
+        })
+    out.update({"repo_label": rec.repo_label, "requirement_id": rec.requirement_id,
+                "created_at": rec.created_at.isoformat() if rec.created_at else None})
+    return out
+
+
 @router.post("/backfill-covered-items", status_code=200)
 async def trigger_backfill_covered_items(
     project_id: str | None = None,
@@ -446,16 +589,105 @@ async def export_testcases(
     return Response(content=content, media_type=media, headers=headers)
 
 
+@router.post(
+    "/ai-import",
+    response_model=AiTestCaseImportResponse,
+    summary="AI 批量导入精简测试用例",
+)
+async def ai_import_testcases(
+    body: AiTestCaseImportRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """供 Cursor、Codex 等 AI 直接调用的用例导入接口。
+
+    调用方只需描述标题、业务场景、前置条件、操作步骤和预期结果，不需要提供
+    ``check_points``、``covered_items`` 等平台内部质量字段，接口也不会生成判定锚点。
+    导入结果直接进入用例库；只传 ``requirement_name`` 即可显示归属需求，不要求平台已有
+    对应需求记录。``project_id`` 和 ``requirement_id`` 仅作为兼容字段保留，普通调用无需传入。
+    """
+    project = await _resolve_ai_import_project(db, body.project_id)
+
+    requirement = None
+    if body.requirement_id:
+        requirement = await db.get(Requirement, body.requirement_id)
+        if not requirement:
+            raise HTTPException(404, "归属需求不存在")
+        if requirement.project_id != project.id:
+            raise HTTPException(400, "归属需求不属于所选项目")
+    requirement_name = requirement.title if requirement else body.requirement_name
+
+    existing_titles: set[str] = set()
+    if body.deduplicate_by_title:
+        query = select(TestCase.title).where(
+            TestCase.project_id == project.id,
+            TestCase.deleted_at.is_(None),
+        )
+        if body.requirement_id:
+            query = query.where(TestCase.requirement_id == body.requirement_id)
+        else:
+            query = query.where(
+                TestCase.requirement_id.is_(None),
+                TestCase.requirement_name == requirement_name,
+            )
+        existing_titles = set((await db.execute(query)).scalars().all())
+
+    operator = _operator_name(current_user)
+    results: list[dict] = []
+    created_count = 0
+    skipped_count = 0
+    for item in body.cases:
+        if body.deduplicate_by_title and item.title in existing_titles:
+            results.append({
+                "status": "skipped",
+                "title": item.title,
+                "reason": "同归属需求下已存在同名用例",
+            })
+            skipped_count += 1
+            continue
+
+        tc = TestCase(
+            **_ai_import_case_data(item, project, body.requirement_id, requirement_name),
+            case_id=await _generate_case_id(db, project),
+        )
+        db.add(tc)
+        await db.flush()
+        await _write_log(db, tc, "create", _tc_snapshot(tc), operator)
+        results.append({
+            "status": "created",
+            "title": tc.title,
+            "id": tc.id,
+            "case_id": tc.case_id,
+        })
+        existing_titles.add(item.title)
+        created_count += 1
+
+    await db.commit()
+    return {
+        "status": "ok",
+        "created": created_count,
+        "skipped": skipped_count,
+        "requirement_id": requirement.id if requirement else None,
+        "requirement_name": requirement_name,
+        "requirement_title": requirement_name,
+        "cases": results,
+    }
+
+
 @router.post("/import", status_code=200)
 async def import_testcases(
     file: UploadFile = File(...),
     project_id: str = Form(...),
+    requirement_name: str = Form(...),
     requirement_id: str | None = Form(None),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
-    """导入用例：支持 xmind / xlsx / md / docx，解析后入库。"""
+    """导入用例：支持 xmind / xlsx / md / docx，归属需求名称必填。"""
     from app.services import case_io
+    requirement_name = requirement_name.strip()
+    if not requirement_name:
+        raise HTTPException(422, "归属需求名称不能为空")
     project = await db.get(Project, project_id)
     if not project:
         raise HTTPException(404, "项目不存在")
@@ -474,6 +706,7 @@ async def import_testcases(
         tc = TestCase(
             project_id=project_id,
             requirement_id=requirement_id or None,
+            requirement_name=requirement_name,
             product_line=project.product_line,
             title=cdict["title"],
             priority=cdict["priority"],
@@ -575,8 +808,11 @@ async def update_testcase(tc_id: str, body: TestCaseCreate, db: AsyncSession = D
     if not tc or tc.deleted_at is not None:
         raise HTTPException(404, "TestCase not found")
     # 只更新客户端实际传的字段(exclude_unset)，并丢弃 NOT NULL 列的 None，避免把 sources 等写成 NULL → 500
-    for k, v in _drop_none_notnull(body.model_dump(exclude_unset=True)).items():
+    updates = _drop_none_notnull(body.model_dump(exclude_unset=True))
+    changed = [k for k, v in updates.items() if getattr(tc, k, None) != v]
+    for k, v in updates.items():
         setattr(tc, k, v)
+    regression_flags.on_content_edited(tc, changed)  # 按变化改过预期：需调整 → 需回归
     await db.flush()
     await _write_log(db, tc, "update", _tc_snapshot(tc), _operator_name(current_user))
     await db.commit()
@@ -603,6 +839,7 @@ async def manual_pass_testcase(tc_id: str, db: AsyncSession = Depends(get_db), c
         raise HTTPException(404, "TestCase not found")
     tc.last_status = "manual_passed"
     tc.in_library = True  # 手动测试通过：纳入用例库(单向，永久保留)
+    regression_flags.on_passed(tc)
     await _write_log(db, tc, "manual_pass", _tc_snapshot(tc), _operator_name(current_user))
     from app.services.defect_review import resolve_open_defects_for_case
     await resolve_open_defects_for_case(db, tc.id, note="手动测试通过，缺陷已解决")

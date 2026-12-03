@@ -97,6 +97,8 @@ export interface TestCase {
   case_id: string
   project_id: string
   requirement_id?: string | null
+  requirement_name?: string | null
+  requirement_title?: string | null
   product_line?: string | null
   source_req_id?: string | null
   modules: string[]
@@ -128,6 +130,7 @@ export interface TestCase {
   affected_api_nodes?: string[] | null
   reason?: string | null
   regression_flag?: 'need_regression' | 'need_adjust' | null
+  regression_impact_id?: string | null  // 打回归标记的那次代码影响分析
   deleted_at?: string | null
   created_at: string
   updated_at: string
@@ -211,6 +214,11 @@ export interface CheckedPoint {
 
 export interface SuggestedValidationItem {
   item: string
+  object?: string
+  action?: string
+  expected?: string
+  scenario_type?: string
+  feature_ref?: string | null
   priority?: string
   source?: string
   reason?: string
@@ -225,15 +233,148 @@ export interface BusinessRepo {
   git_url: string
   default_branch: string
   project_id?: string | null
-  clone_depth?: number
   enabled?: boolean
-  has_token?: boolean
   created_at?: string
+}
+
+// Guardian 服务的业务仓库（代码变更分析的仓库下拉以此为准）
+export interface GuardianRepo {
+  name: string
+  product: string
+  branch: string
+  git: string
+  default: boolean
+  changeSet: boolean   // 能出变更集（已 clone）
+  graphReady: boolean  // 图谱已建
+  graphLoading?: boolean  // envoy 刚启动，图谱还在后台加载
+  graphTriples?: number   // 图谱规模（三元组数）
+}
+
+// Guardian 代码图谱浏览：节点（文件 / 符号 / 表 / 接口）
+export interface GraphBrowseNode {
+  iri: string
+  type: 'File' | 'Symbol' | 'Table' | 'Endpoint'
+  name: string   // 可读短名：文件路径、类#方法、表名、接口
+  label: string  // 图里的原始名称（符号为 SCIP 全名）
+}
+
+export interface GraphNeighbor extends GraphBrowseNode {
+  edges: string[]  // references / calls / reads / writes / serves ...
+  count: number    // 汇总的引用条数
+}
+
+export interface GraphNodeDetail {
+  node: GraphBrowseNode | null  // null = 不在图里
+  file: GraphBrowseNode | null  // 符号所在文件
+  symbols: GraphBrowseNode[]
+  symbolsTotal: number
+  dependsOn: GraphNeighbor[]
+  dependsOnTotal: number
+  dependents: GraphNeighbor[]
+  dependentsTotal: number
+  externalTotal: number  // 用到的仓库外符号（JDK/三方库）数
+  // 接口节点才有：图里没有前端→后端的边，由 envoy 的跨仓调用索引补
+  api?: {
+    status: ApiIndexStatus
+    declaredIn: (DeclaredEndpoint & { iri: string })[]  // 声明它的后端文件
+    callers: ApiCaller[]
+  }
+}
+
+export type ApiIndexStatus = 'ready' | 'loading' | 'unavailable'
+
+export interface DeclaredEndpoint {
+  method: string
+  path: string   // 后端代码里的路径（不含服务前缀）
+  file: string
+  line: number
+}
+
+// 前端代码里调用某接口的位置
+export interface ApiCaller {
+  repo: string
+  file: string
+  line: number
+  url: string           // 源码里的地址（含服务前缀；拼接地址为还原后的）
+  key: string | null    // 地址赋给的常量名
+  via?: string[]        // 同文件里包装这个地址的函数
+  graph: 'ready' | 'loading' | 'none'  // 调用方仓库图谱里能否找到该文件
+  fileIri?: string
+  symbolIri?: string    // 地址常量 / 包装函数的图谱节点（与 usedBy 同一口径）
+  usedBy?: string[]     // 用到这个地址常量 / 包装函数的文件（实际发请求的页面/组件）
+  usedByNodes?: { name: string; iri: string }[]
+  usedByTotal?: number
+}
+
+export interface ApiLocateTarget {
+  repo: string
+  path: string
+  endpoints: (DeclaredEndpoint & { iri: string })[]
+  callers: ApiCaller[]
+}
+
+export interface ApiLocateResult {
+  query: string
+  api: { prefix: string; repo: string; path: string } | null  // null = 没带服务前缀或前缀对不上仓库
+  targets: ApiLocateTarget[]
+  index: ApiIndexStatus
+}
+
+// 仓库接口总览
+export interface RepoApiOverview {
+  repo: string
+  index: ApiIndexStatus
+  endpoints: (DeclaredEndpoint & { iri: string; callers: number; callerRepos: string[] })[]
+  undeclared: { path: string; callers: number; callerRepos: string[] }[]   // 前端在调、本仓库没找到声明
+  outbound: { target: string; path: string; declared: boolean; sites: number; files: string[] }[]  // 本仓库调用的后端接口
+}
+
+// 一次分析里的一个仓库及其比对范围
+export interface RepoTarget {
+  name: string
+  target_branch?: string | null
+  commit_id?: string | null
+  base_branch?: string | null
+  head_sha?: string | null
+}
+
+export interface ChangedFeature {
+  feature_id: string
+  feature: string
+  change_type: '新增' | '修改' | '删除' | '无行为变化'
+  before?: string
+  after: string
+  req_point_ref?: string | null
+  pages?: string[]
+  apis?: string[]
+  fields?: string[]
+  risk?: string
+  priority?: string
+  evidence?: string[]
+}
+
+export interface AffectedScenario {
+  scenario_id: string
+  module?: string
+  scenario: string
+  reason: string
+  feature_refs?: string[]  // 由哪些功能点变化波及（ChangedFeature.feature_id）
+  via?: string[]
+  expected?: string
+  priority?: string
+}
+
+export interface CaseMatchScenario {
+  scenario_id: string
+  kind: 'changed' | 'affected' | 'suggested'
+  scenario: string
+  hits: Array<{ case_uuid: string; case_id?: string; title?: string; reason?: string; expect_changes?: boolean; old_expected?: string; new_expected?: string }>
 }
 
 export interface ChangeImpactRecord {
   impact_id: string
   requirement_id?: string | null
+  project_id?: string | null
   business_repo_id?: string | null
   trigger_mode?: string
   mr_id?: string | null
@@ -241,6 +382,7 @@ export interface ChangeImpactRecord {
   base_branch?: string | null
   target_branch?: string | null
   head_sha?: string | null
+  repo_targets?: RepoTarget[] | null  // 多仓库分析；老记录为空
   status: 'pending' | 'running' | 'done' | 'failed' | 'degraded'
   analysis_status?: string
   schema_version?: string | null
@@ -255,6 +397,50 @@ export interface ChangeImpactRecord {
     overall_risk?: string
   }
   changed_units?: Array<Record<string, unknown>>
+  changed_features?: ChangedFeature[]
+  affected_scenarios?: AffectedScenario[]
+  // 变更集来源：代码由 Guardian 拉取并给出 diff（平台不持有代码）
+  change_source?: {
+    provider: 'guardian'
+    product?: string
+    repo?: string
+    base?: string
+    merge_base?: string | null
+    files?: number
+    diff_truncated?: boolean
+    fetch_error?: string | null
+    repos?: Array<{ name: string; files?: number; diff_truncated?: boolean; fetch_error?: string | null }>
+  }
+  // 阶段 B：没有存量用例的场景生成用例（未关联需求时 status=skipped，只匹配存量）
+  generation?: {
+    status: 'done' | 'failed' | 'skipped'
+    rematching?: boolean  // 正在重新匹配存量用例（生成结果保留）
+    generating?: boolean  // 正在按选中的回归范围生成用例（匹配结果保留）
+    created?: number
+    last_created?: number  // 最近一次按回归范围生成新增的条数
+    last_error?: string    // 最近一次按回归范围生成没成功的原因（之前已生成的保留）
+    case_ids?: string[]
+    by_scenario?: Record<string, string[]>  // 场景 → 为它生成的用例
+    case_info?: Record<string, { case_id?: string; title?: string }>  // 生成用例 uuid → 编号/标题
+    existing_by_scenario?: Record<string, Array<{ case_uuid: string; case_id?: string; title?: string }>>  // 生成的与需求下已有用例重复 → 场景已被这些用例覆盖
+    scenario_ids?: string[]
+    feature_ids?: string[]
+    scenarios_total?: number
+    regression_marked?: number
+    adjust_marked?: number
+    dropped_duplicates?: Array<{ title?: string; duplicate_of?: string; duplicate_title?: string; reason?: string }>
+    dedupe_error?: string
+    reason?: string
+    error?: string
+  }
+  // 阶段 B：场景 → 已入库用例匹配
+  case_match?: {
+    status: 'done' | 'failed' | 'skipped'
+    library_size?: number
+    reason?: string
+    error?: string
+    scenarios?: CaseMatchScenario[]
+  }
   impact_scope?: {
     affected_pages?: string[]
     affected_components?: string[]
@@ -266,33 +452,35 @@ export interface ChangeImpactRecord {
   logic_changes?: Array<Record<string, unknown>>
   risk_assessment?: Array<{ area?: string; risk_level?: string; reason?: string; evidence?: Record<string, unknown> }>
   suggested_validation_items?: SuggestedValidationItem[]
-  pending_questions?: string[]
+  analysis_notes?: string[]
   entry_coverage_matrix?: Array<{ entry: string; wired: boolean | 'unknown'; evidence?: string }>
-  reuse?: {
-    reusable?: Array<{ item?: string; case_id?: string; case_uuid?: string; title?: string; sim?: number; reason?: string }>
-    need_adjust?: Array<{ item?: string; case_id?: string; case_uuid?: string; title?: string; reason?: string }>
-    need_new?: Array<{ item?: string; reason?: string }>
-  }
-  graph_expansion?: {
-    nodes?: Array<{ node_id: string; node_type?: string; name?: string; path_conf?: number; evidence_chain?: string[] }>
-    seeds?: string[]
-    truncated?: string[]
-  }
 }
 
-export interface GraphNode {
-  node_id: string
-  node_type: string
-  name: string
-  repo?: string | null
-  attrs?: Record<string, unknown>
-  status?: string
+// 一次代码变更要回归的用例：存量命中（需调整/需回归）+ 本次生成
+export interface ImpactCase extends TestCase {
+  group: 'adjust' | 'regression' | 'generated'
+  still_flagged: boolean  // 回归标记仍是本次变更打的（执行通过/人工确认后为 false）
+  hit_scenarios: string[]
 }
 
-export interface GraphExpandResponse {
-  nodes: Array<{ node_id: string; node_type?: string; name?: string; path_conf?: number; evidence_chain?: string[] }>
-  seeds: string[]
-  truncated: string[]
+// 用例回归标记的来由
+export interface RegressionContext {
+  regression_flag?: 'need_regression' | 'need_adjust' | null
+  impact_id?: string | null
+  repo_label?: string | null
+  requirement_id?: string | null
+  created_at?: string | null
+  scenarios: Array<{
+    scenario_id: string
+    kind: 'changed' | 'affected' | 'suggested'
+    scenario: string
+    hit_reason?: string
+    change_type?: string
+    before?: string
+    after?: string
+    risk?: string
+    reason?: string
+  }>
 }
 
 export interface CoverageMatrixRow {

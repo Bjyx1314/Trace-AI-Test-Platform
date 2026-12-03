@@ -1,18 +1,11 @@
-"""图谱构建：消费 code-graph-scan skill 输出，全量事实导入节点/边（方案 9.6 第一步）。
+"""图谱节点/边幂等 upsert（运行时映射：用例 → 页面 → 接口，由 runtime_collector 写入）。
 
-skill 输出结构（约定）：
-{
-  "schema_version": "1.0",
-  "repo": "order-web",
-  "nodes": [{"node_id","node_type","name","attrs"}...],
-  "edges": [{"from","to","edge_type","source","confidence","evidence"}...]
-}
-节点/边幂等 upsert；打统一 seen_in_version（本轮扫描版本），供陈旧性治理续期。
+代码事实（文件/符号依赖）不在平台建图，归 Guardian；平台图谱只保留测试侧的业务映射。
+打 seen_in_version 供陈旧性治理续期。
 """
 from __future__ import annotations
 import logging
 
-from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -47,32 +40,3 @@ async def upsert_edge(db: AsyncSession, *, from_node: str, to_node: str, edge_ty
               "seen_in_version": seen_in_version, "status": "active"},
     )
     await db.execute(stmt)
-
-
-async def import_scan_output(db: AsyncSession, scan: dict, *, version: str) -> dict:
-    """全量导入 code-graph-scan 输出。返回 {nodes, edges} 计数。"""
-    nodes = scan.get("nodes") or []
-    edges = scan.get("edges") or []
-    repo = scan.get("repo")
-    for n in nodes:
-        nid = n.get("node_id")
-        if not nid:
-            continue
-        await upsert_node(db, node_id=nid, node_type=n.get("node_type", "file"),
-                          name=n.get("name") or nid, repo=n.get("repo") or repo,
-                          attrs=n.get("attrs") or {}, seen_in_version=version)
-    # 先提交节点，再建边（边的 from/to 需节点存在，虽无 FK 但语义上先节点）
-    await db.commit()
-    valid_ids = set((await db.execute(select(GraphNode.node_id))).scalars().all())
-    edge_n = 0
-    for e in edges:
-        f, t = e.get("from"), e.get("to")
-        if not f or not t or f not in valid_ids or t not in valid_ids:
-            continue
-        await upsert_edge(db, from_node=f, to_node=t, edge_type=e.get("edge_type", "calls"),
-                          source=e.get("source", "static_scan"), confidence=e.get("confidence", 1.0),
-                          evidence=e.get("evidence"), seen_in_version=version)
-        edge_n += 1
-    await db.commit()
-    logger.info("图谱全量导入[repo=%s ver=%s]：节点 %d 边 %d", repo, version, len(nodes), edge_n)
-    return {"nodes": len(nodes), "edges": edge_n}

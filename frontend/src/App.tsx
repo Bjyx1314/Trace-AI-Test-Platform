@@ -1,5 +1,5 @@
-﻿import { useEffect, useState } from 'react'
-import { BrowserRouter, Routes, Route, useSearchParams, useNavigate } from 'react-router-dom'
+import { useEffect, useState } from 'react'
+import { BrowserRouter, Routes, Route, Navigate, useSearchParams, useNavigate, useLocation } from 'react-router-dom'
 import { ConfigProvider, Spin, Result } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import { themeConfig } from './styles/theme'
@@ -9,7 +9,7 @@ import Requirements from './pages/Requirements'
 import RequirementDetail from './pages/RequirementDetail'
 import TestCases from './pages/TestCases'
 import TestCaseList from './pages/TestCaseList'
-import CodeGraph from './pages/CodeGraph'
+import CodeDeps from './pages/CodeDeps'
 import QualityRules from './pages/QualityRules'
 import ProjectSettings from './pages/ProjectSettings'
 import ExecutionHistory from './pages/ExecutionHistory'
@@ -26,6 +26,7 @@ import Login from './pages/Login'
 import { useAuthStore, restoreAuth } from './store/authStore'
 import { authApi } from './api'
 import { loadPlatformGroups } from './components/ExecConfigModal'
+import { safeRedirect } from './utils/externalTaskSso'
 
 function AuthInit({ children }: { children: React.ReactNode }) {
   const [searchParams] = useSearchParams()
@@ -35,22 +36,62 @@ function AuthInit({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const init = async () => {
+      const saveUser = (user: any) => {
+        localStorage.setItem('platform_user', JSON.stringify(user))
+        setUser(user)
+      }
+      const refreshUser = async (fallback?: any) => {
+        try {
+          const me = await authApi.me()
+          saveUser(me.data)
+          return true
+        } catch (err: any) {
+          if ([401, 403].includes(err?.response?.status)) {
+            localStorage.removeItem('platform_jwt')
+            localStorage.removeItem('platform_user')
+            setUser(null)
+            return false
+          }
+          if (fallback) saveUser(fallback)
+          return false
+        }
+      }
       const urlToken = searchParams.get('token')
+      const feishuTicket = searchParams.get('feishu_ticket')
 
-      if (urlToken) {
-        // 从 external task system 跳转过来：用 token 静默换平台 JWT，不经过登录界面
+      if (feishuTicket) {
+        // 飞书 OAuth 回调只带短期票据；立即换平台 JWT，并从地址栏清除票据。
+        try {
+          const r = await authApi.exchangeFeishu(feishuTicket)
+          localStorage.setItem('platform_jwt', r.data.jwt)
+          saveUser(r.data.user)
+          await refreshUser(r.data.user)
+          const params = new URLSearchParams(searchParams)
+          params.delete('feishu_ticket')
+          const p = window.location.pathname
+          // 落在登录页/无权限页时，回到登录前想访问的页面(?redirect=)，没有则回首页
+          const onEntry = p === '/login' || p === '/unauthorized'
+          const newSearch = params.toString()
+          navigate(onEntry ? safeRedirect(params.get('redirect')) : p + (newSearch ? `?${newSearch}` : ''), { replace: true })
+        } catch (err: any) {
+          const detail = err?.response?.data?.detail || '飞书登录失败，请重新授权'
+          navigate(`/login?feishu_error=${encodeURIComponent(detail)}`, { replace: true })
+        }
+      } else if (urlToken) {
+        // 从可选外部任务系统跳转过来：用 token 静默换平台 JWT。
         try {
           const r = await authApi.verify(urlToken)
           localStorage.setItem('platform_jwt', r.data.jwt)
-          localStorage.setItem('platform_user', JSON.stringify(r.data.user))
-          setUser(r.data.user)
+          saveUser(r.data.user)
+          await refreshUser(r.data.user)
           // 清除 URL 中的 token 参数；若落在 /login 或 /unauthorized 则回首页
           const params = new URLSearchParams(searchParams)
           params.delete('token')
-          const newSearch = params.toString()
           const p = window.location.pathname
-          const target = (p === '/login' || p === '/unauthorized') ? '/' : p
-          navigate(target + (newSearch ? `?${newSearch}` : ''), { replace: true })
+          // 落在登录页/无权限页时，回到登录前想访问的页面(?redirect=)，没有则回首页
+          const onEntry = p === '/login' || p === '/unauthorized'
+          const newSearch = params.toString()
+          navigate(onEntry ? safeRedirect(params.get('redirect')) : p + (newSearch ? `?${newSearch}` : ''), { replace: true })
         } catch {
           navigate('/unauthorized', { replace: true })
         }
@@ -58,7 +99,8 @@ function AuthInit({ children }: { children: React.ReactNode }) {
         // 尝试从 localStorage 恢复
         const saved = restoreAuth()
         if (saved) {
-          setUser(saved as any)
+          saveUser(saved)
+          await refreshUser(saved)
         }
         // mock_mode 下不要求必须登录，正常进入
       }
@@ -80,31 +122,15 @@ function AuthInit({ children }: { children: React.ReactNode }) {
   return <>{children}</>
 }
 
-// external task system(IdP)地址。优先用构建期注入的 VITE_EXTERNAL_TASK_URL(生产域名场景必须显式配置);
-// 未配置时按"当前访问主机:3000"推导——别人用 IP 访问本平台时,会带去同一台的 external task system,
-// 而不是写死的 localhost(写死 localhost 会让非本机用户被带回自己的本地,登录必失败)。
-function agentBoardUrl(): string {
-  const fromEnv = import.meta.env.VITE_EXTERNAL_TASK_URL
-  if (fromEnv) return fromEnv
-  return `${window.location.protocol}//${window.location.hostname}:3000`
-}
-
 function RequireAuth({ children }: { children: React.ReactNode }) {
   const authed = !!localStorage.getItem('platform_jwt')
-  useEffect(() => {
-    if (authed) return
-    // 未登录 → 整页弹到 external task system 发券入口。发券地址优先用后台配置的「SSO 对接认证地址」,
-    // 取不到再回落 env/当前主机。已登录看板则静默换票回来;没登过则在看板登一次再回来。
-    const here = encodeURIComponent(window.location.href)
-    const go = (base: string) => {
-      const b = (base || '').replace(/\/+$/, '') || agentBoardUrl()
-      window.location.href = `${b}/api/auth/sso/launch?redirect=${here}`
-    }
-    authApi.ssoConfig()
-      .then((r) => go(r.data.external_task_url))
-      .catch(() => go(agentBoardUrl()))
-  }, [authed])
-  if (!authed) return null
+  const location = useLocation()
+  if (!authed) {
+    // 未登录进入本平台登录页并带上原路径；外部任务系统携带 token 时由 AuthInit 静默换票。
+    const from = location.pathname + location.search
+    const to = from && from !== '/' ? `/login?redirect=${encodeURIComponent(from)}` : '/login'
+    return <Navigate to={to} replace />
+  }
   return <>{children}</>
 }
 
@@ -117,6 +143,22 @@ function RequireAdmin({ children }: { children: React.ReactNode }) {
   }
   return <>{children}</>
 }
+
+function RequireMenu({ menu, children }: { menu: string; children: React.ReactNode }) {
+  const { isAdmin, menuKeys } = useAuthStore()
+  if (!isAdmin && !menuKeys.includes(menu)) {
+    return <Result status="403" title="无权限" subTitle="当前角色未配置该菜单，请联系管理员。" />
+  }
+  return <>{children}</>
+}
+
+function HomeRoute() {
+  const { isAdmin, menuKeys } = useAuthStore()
+  if (isAdmin || menuKeys.includes('/')) return <Dashboard />
+  return <Navigate to={menuKeys[0] || '/unauthorized'} replace />
+}
+
+const menu = (key: string, node: React.ReactNode) => <RequireMenu menu={key}>{node}</RequireMenu>
 
 export default function App() {
   return (
@@ -132,23 +174,24 @@ export default function App() {
                 <RequireAuth>
                   <AppLayout>
                     <Routes>
-                      <Route path="/" element={<Dashboard />} />
-                      <Route path="/requirements" element={<Requirements />} />
-                      <Route path="/requirements/:id" element={<RequirementDetail />} />
-                      <Route path="/testcases" element={<TestCases />} />
-                      <Route path="/testcases/list" element={<TestCaseList />} />
-                      <Route path="/code-graph" element={<CodeGraph />} />
-                      <Route path="/executions" element={<ExecutionHistory />} />
-                      <Route path="/defects" element={<DefectReview />} />
-                      <Route path="/enums" element={<RequireAdmin><EnumManagement /></RequireAdmin>} />
-                      <Route path="/app-login-recipes" element={<RequireAdmin><AppLoginRecipes /></RequireAdmin>} />
-                      <Route path="/page-cache" element={<PageCache />} />
-                      <Route path="/data-orchestration" element={<RequireAdmin><DataOrchestration /></RequireAdmin>} />
-                      <Route path="/frameworks" element={<RequireAdmin><FrameworkRepos /></RequireAdmin>} />
-                      <Route path="/users" element={<RequireAdmin><UserManagement /></RequireAdmin>} />
-                      <Route path="/system-settings" element={<RequireAdmin><SystemSettings /></RequireAdmin>} />
-                      <Route path="/quality-rules" element={<RequireAdmin><QualityRules /></RequireAdmin>} />
-                      <Route path="/project-settings" element={<ProjectSettings />} />
+                      <Route path="/" element={<HomeRoute />} />
+                      <Route path="/requirements" element={menu('/requirements', <Requirements />)} />
+                      <Route path="/requirements/:id" element={menu('/requirements', <RequirementDetail />)} />
+                      <Route path="/testcases" element={menu('/testcases', <TestCases />)} />
+                      <Route path="/testcases/list" element={menu('/testcases', <TestCaseList />)} />
+                      <Route path="/code-graph" element={<Navigate to="/code-deps" replace />} />
+                      <Route path="/code-deps" element={menu('/code-deps', <CodeDeps />)} />
+                      <Route path="/executions" element={menu('/executions', <ExecutionHistory />)} />
+                      <Route path="/defects" element={menu('/defects', <DefectReview />)} />
+                      <Route path="/enums" element={menu('/enums', <RequireAdmin><EnumManagement /></RequireAdmin>)} />
+                      <Route path="/app-login-recipes" element={menu('/app-login-recipes', <RequireAdmin><AppLoginRecipes /></RequireAdmin>)} />
+                      <Route path="/page-cache" element={menu('/page-cache', <PageCache />)} />
+                      <Route path="/data-orchestration" element={menu('/data-orchestration', <RequireAdmin><DataOrchestration /></RequireAdmin>)} />
+                      <Route path="/frameworks" element={menu('/frameworks', <RequireAdmin><FrameworkRepos /></RequireAdmin>)} />
+                      <Route path="/users" element={menu('/users', <RequireAdmin><UserManagement /></RequireAdmin>)} />
+                      <Route path="/system-settings" element={menu('/system-settings', <RequireAdmin><SystemSettings /></RequireAdmin>)} />
+                      <Route path="/quality-rules" element={menu('/quality-rules', <RequireAdmin><QualityRules /></RequireAdmin>)} />
+                      <Route path="/project-settings" element={menu('/project-settings', <ProjectSettings />)} />
                     </Routes>
                   </AppLayout>
                 </RequireAuth>

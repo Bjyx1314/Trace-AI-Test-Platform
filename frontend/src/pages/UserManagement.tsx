@@ -1,11 +1,13 @@
-﻿import { useEffect, useState } from 'react'
-import { Table, Tag, message, Card, Button, Modal, Form, Input, Select } from 'antd'
+import { useEffect, useState } from 'react'
+import { Table, Tag, message, Card, Button, Modal, Form, Input, Select, Tabs } from 'antd'
 import { confirmDialog } from '../components/ConfirmModal'
-import { usersApi } from '../api'
+import { rolesApi, usersApi, type PlatformRole } from '../api'
 import { PANEL_CARD_STYLE } from '../styles/theme'
+import RoleManagement from './RoleManagement'
 
 export default function UserManagement() {
   const [data, setData] = useState<any[]>([])
+  const [roles, setRoles] = useState<PlatformRole[]>([])
   const [loading, setLoading] = useState(false)
   const [createOpen, setCreateOpen] = useState(false)
   const [creating, setCreating] = useState(false)
@@ -16,7 +18,15 @@ export default function UserManagement() {
 
   const load = () => {
     setLoading(true)
-    usersApi.list().then((r) => setData(r.data)).finally(() => setLoading(false))
+    Promise.allSettled([usersApi.list(), rolesApi.list()])
+      .then(([users, roleRes]) => {
+        if (users.status === 'fulfilled') setData(users.value.data)
+        if (roleRes.status === 'fulfilled') setRoles(roleRes.value.data)
+        if (users.status === 'rejected' || roleRes.status === 'rejected') {
+          message.error('用户或角色数据加载失败，请稍后重试')
+        }
+      })
+      .finally(() => setLoading(false))
   }
 
   useEffect(load, [])
@@ -80,7 +90,14 @@ export default function UserManagement() {
     { title: '姓名', dataIndex: 'name', key: 'name', width: 130, render: (v: string) => v || '—' },
     {
       title: '来源', dataIndex: 'auth_source', key: 'auth_source', width: 120,
-      render: (v: string) => <Tag color={v === 'local' ? 'blue' : 'default'}>{v === 'local' ? '本地账号' : 'external task system'}</Tag>,
+      render: (v: string) => {
+        const source = v === 'local'
+          ? { color: 'blue', label: '本地账号' }
+          : v === 'feishu'
+            ? { color: 'cyan', label: '飞书' }
+            : { color: 'default', label: '外部任务系统' }
+        return <Tag color={source.color}>{source.label}</Tag>
+      },
     },
     {
       title: '状态', dataIndex: 'is_active', key: 'is_active', width: 90,
@@ -100,29 +117,13 @@ export default function UserManagement() {
       ),
     },
     {
-      title: '修改角色', key: 'role_action', width: 200,
-      render: (_: any, row: any) => (
-        <div style={{ display: 'inline-flex', background: '#F1F4F6', borderRadius: 10, padding: 3, gap: 3 }}>
-          {([['admin', 'shield_person', '管理员'], ['user', 'person', '普通用户']] as const).map(([val, icon, label]) => {
-            const on = row.role === val
-            // 选中态：管理员=橙色软胶囊，普通用户=中性白胶囊；未选中=透明灰
-            const activeStyle = val === 'admin'
-              ? { background: '#FEF3EE', color: '#B5600A', border: '1px solid #F5D6C8', boxShadow: 'none' }
-              : { background: '#fff', color: '#475569', border: '1px solid #E7ECF0', boxShadow: '0 1px 3px rgba(16,24,40,.08)' }
-            return (
-              <div key={val} onClick={() => { if (!on) handleRoleChange(row.id, val) }}
-                style={{
-                  display: 'inline-flex', alignItems: 'center', gap: 5, padding: '5px 12px', borderRadius: 8,
-                  fontSize: 12.5, fontWeight: 600, cursor: on ? 'default' : 'pointer', whiteSpace: 'nowrap',
-                  transition: 'all .15s',
-                  ...(on ? activeStyle : { background: 'transparent', color: '#94A3B8', border: '1px solid transparent', boxShadow: 'none' }),
-                }}>
-                <span className="ms" style={{ fontSize: 15 }}>{icon}</span>{label}
-              </div>
-            )
-          })}
-        </div>
-      ),
+      title: '角色', key: 'role_action', width: 180,
+      render: (_: any, row: any) => <Select
+        value={row.role}
+        style={{ width: 150 }}
+        options={roles.map((role) => ({ value: role.key, label: role.name }))}
+        onChange={(value) => handleRoleChange(row.id, value)}
+      />,
     },
     {
       title: '操作', key: 'action', width: 100,
@@ -141,8 +142,7 @@ export default function UserManagement() {
     },
   ]
 
-  return (
-    <div style={{ padding: 24 }}>
+  const userPanel = <>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', marginBottom: 16 }}>
         <Button type="primary" onClick={() => setCreateOpen(true)}>新增账号</Button>
       </div>
@@ -180,10 +180,18 @@ export default function UserManagement() {
             <Input placeholder="选填，显示名称" />
           </Form.Item>
           <Form.Item name="role" label="角色">
-            <Select options={[{ value: 'user', label: '普通用户' }, { value: 'admin', label: '管理员' }]} />
+            <Select options={roles.map((role) => ({ value: role.key, label: role.name }))} />
           </Form.Item>
         </Form>
       </Modal>
+  </>
+
+  return (
+    <div style={{ padding: 24 }}>
+      <Tabs items={[
+        { key: 'users', label: '用户管理', children: userPanel },
+        { key: 'roles', label: '角色与菜单', children: <RoleManagement onChanged={load} /> },
+      ]} />
     </div>
   )
 }

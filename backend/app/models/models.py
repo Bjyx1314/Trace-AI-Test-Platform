@@ -1,4 +1,4 @@
-"""All ORM models for the AI Test Platform."""
+"""All ORM models for TraceAI Test Platform."""
 from __future__ import annotations
 import uuid
 from datetime import datetime
@@ -104,6 +104,7 @@ class TestCase(Base):
     case_id: Mapped[str] = mapped_column(String(50), unique=True, index=True)  # TC-{PREFIX}-{seq:04d}
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
     requirement_id: Mapped[str | None] = mapped_column(ForeignKey("requirements.id"))
+    requirement_name: Mapped[str | None] = mapped_column(String(500))  # 可只填需求名，不要求平台已有需求记录
     slice_id: Mapped[str | None] = mapped_column(ForeignKey("requirement_slices.id"), index=True)  # 归属的需求切片
     product_line: Mapped[str | None] = mapped_column(String(50))
     source_req_id: Mapped[str | None] = mapped_column(String(50))
@@ -143,6 +144,8 @@ class TestCase(Base):
     affected_page_nodes: Mapped[list | None] = mapped_column(JSONB)  # skill 影响面: 页面标识(V1 定标识体系占位)
     affected_api_nodes: Mapped[list | None] = mapped_column(JSONB)   # skill 影响面: 接口标识
     regression_flag: Mapped[str | None] = mapped_column(String(20))  # need_regression/need_adjust（阶段B命中已有用例时标）
+    # 打标记的那次代码影响分析（ChangeImpactRecord.id，无 FK）。执行通过/人工确认时与 regression_flag 一起清空
+    regression_impact_id: Mapped[str | None] = mapped_column(String(36))
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=func.now(), onupdate=func.now())
@@ -343,21 +346,39 @@ class EnumLog(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
 
 
+class PlatformRole(Base):
+    """可配置的平台角色；menu_keys 保存该角色可见的一级菜单路径。"""
+    __tablename__ = "platform_roles"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    key: Mapped[str] = mapped_column(String(20), unique=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    menu_keys: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
+    is_system: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=func.now(), onupdate=func.now())
+
+
 class PlatformUser(Base):
-    """平台用户表：存储从 external task system 同步过来的用户及其在本平台的角色。"""
+    """平台用户表：存储外部任务系统、本地账号或飞书 OAuth 用户及其角色。"""
     __tablename__ = "platform_users"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    # external task system SSO 用户的外部 id；本地账号用户可为空
+    # 外部任务系统 SSO 用户 id；本地账号或仅飞书 OAuth 用户可为空
     external_task_user_id: Mapped[str | None] = mapped_column(String(200), unique=True, nullable=True, index=True)
+    # 飞书 OAuth 稳定身份；首次授权会映射到已有用户，之后不再依赖姓名/邮箱匹配。
+    feishu_union_id: Mapped[str | None] = mapped_column(String(200), unique=True, nullable=True, index=True)
+    feishu_open_id: Mapped[str | None] = mapped_column(String(200), unique=True, nullable=True, index=True)
     email: Mapped[str | None] = mapped_column(String(200))
     name: Mapped[str | None] = mapped_column(String(200))
-    role: Mapped[str] = mapped_column(String(20), default="user")  # admin / user
-    # 本地账号密码登录（external task system 不可用时）
+    role: Mapped[str] = mapped_column(
+        String(20), ForeignKey("platform_roles.key", ondelete="RESTRICT"), default="user",
+    )
+    # 本地账号密码登录（外部任务系统不可用时）
     username: Mapped[str | None] = mapped_column(String(100), unique=True, nullable=True, index=True)
     password_hash: Mapped[str | None] = mapped_column(String(255))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)  # False = 已禁用
-    auth_source: Mapped[str] = mapped_column(String(20), default="external_task")  # external_task / local
+    auth_source: Mapped[str] = mapped_column(String(20), default="external_task")  # external_task / feishu / local
     # 该用户专属的 AI 中转 key：所有 AI 操作(分析/生成/执行/App)走发起人自己的 key；
     # 未配置则发起 AI 操作时报错"未分配key"，由管理员在用户管理里配置。
     ai_api_key: Mapped[str | None] = mapped_column(String(255))
@@ -396,7 +417,7 @@ class AutomationGenSwitch(Base):
 
 
 class AppSetting(Base):
-    """通用键值配置（仅管理员可改）。当前承载 SSO 对接认证地址(external_task_sso_url)等。"""
+    """通用键值配置（仅管理员可改）。当前承载 SSO 对接认证地址等。"""
     __tablename__ = "app_settings"
 
     key: Mapped[str] = mapped_column(String(100), primary_key=True)
@@ -531,7 +552,7 @@ class AppLoginRecipe(Base):
     - match_keywords: 逗号分隔关键词，对 "{platform_key} {label}" 小写做「全部命中」匹配（如 "商,app"）。
     - env_steps: 选环境的自然语言步骤，一行一步，可用 {env} 占位；留空=该 App 无需选环境。
     - restart_after_env: 选完环境是否杀 App 重启（Android App 切环境后需重启才生效）。
-    - needs_tenant: 是否需要登录后校验/切换租户（仅Android App）。
+    - needs_tenant: 是否需要登录后校验/切换租户（仅 Android App）。
     启动页/引导页/权限弹窗由通用前置目标自动趟过，无需在配方里写。
     """
     __tablename__ = "app_login_recipes"
@@ -542,8 +563,8 @@ class AppLoginRecipe(Base):
     env_steps: Mapped[str | None] = mapped_column(Text)  # 选环境步骤(一行一步)，可空
     restart_after_env: Mapped[bool] = mapped_column(Boolean, default=False)
     needs_tenant: Mapped[bool] = mapped_column(Boolean, default=False)
-    # 切租户/租户的自然语言步骤(可空)。空=用默认「首页左上角租户名」流程(Android App)；
-    # 有值=按此流程切(如Android App：点『我的』→看当前租户→不符则点租户名进列表→选目标租户)。可用 {tenant} 占位。
+    # 切租户的自然语言步骤(可空)。空=用默认「首页左上角租户名」流程(Android App)；
+    # 有值=按此流程切(如点『我的』→看当前租户→不符则点租户名进列表→选目标租户)。可用 {tenant} 占位。
     tenant_steps: Mapped[str | None] = mapped_column(Text)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
@@ -581,6 +602,8 @@ class ChangeImpactRecord(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     requirement_id: Mapped[str | None] = mapped_column(ForeignKey("requirements.id"), index=True)
+    # 所属项目：决定去哪个项目的用例库匹配存量用例（关联需求时取需求的项目，未关联需求时由发起页传）
+    project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id"), index=True)
     business_repo_id: Mapped[str | None] = mapped_column(ForeignKey("business_repos.id"))
     trigger_mode: Mapped[str] = mapped_column(String(20), default="paste_diff")  # paste_diff/local_path/repo_branch
     mr_id: Mapped[str | None] = mapped_column(String(100))
@@ -588,6 +611,9 @@ class ChangeImpactRecord(Base):
     base_branch: Mapped[str | None] = mapped_column(String(100))
     target_branch: Mapped[str | None] = mapped_column(String(100))
     head_sha: Mapped[str | None] = mapped_column(String(60))
+    # 多仓库分析（仓库清单来自 Guardian）：[{name, base_branch, target_branch, commit_id, head_sha}]。
+    # 有值时 head_sha 是各仓库比对范围的组合摘要（缓存键），老记录为空。
+    repo_targets: Mapped[list | None] = mapped_column(JSONB)
     status: Mapped[str] = mapped_column(String(20), default="pending")  # pending/running/done/failed/degraded
     schema_version: Mapped[str | None] = mapped_column(String(20))
     impact_json: Mapped[dict | None] = mapped_column(JSONB)  # 机读结构化影响(方案 8.4 契约)

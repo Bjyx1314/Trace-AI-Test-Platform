@@ -1,4 +1,4 @@
-﻿import api from './client'
+import api from './client'
 import type {
   Project,
   Requirement,
@@ -18,12 +18,18 @@ import type {
   PipelineStatus,
   CoveredItem,
   ChangeImpactRecord,
+  ImpactCase,
+  RegressionContext,
   BusinessRepo,
+  GuardianRepo,
+  GraphBrowseNode,
+  GraphNodeDetail,
+  ApiLocateResult,
+  RepoApiOverview,
+  RepoTarget,
   CoverageMatrixResponse,
   Experience,
   ExperienceRecallResponse,
-  GraphNode,
-  GraphExpandResponse,
 } from '../types/api'
 
 // ─── Projects ────────────────────────────────────────────────────────────────
@@ -68,6 +74,9 @@ export const requirementsApi = {
   coverage: (id: string) => api.get<{ coverage_percent: number; total_points?: number; covered_points?: string[]; uncovered_points: string[]; case_count: number; scoped?: boolean }>(`/requirements/${id}/coverage`, { timeout: 600000 }),
   updateConfirmationPoint: (reqId: string, pointId: string, data: ConfirmationPointUpdateInput, sliceId?: string) =>
     api.patch<Requirement>(`/requirements/${reqId}/confirmation-points/${pointId}`, data, { params: sliceId ? { slice_id: sliceId } : undefined }),
+  // 代码影响分析追加的二轮待确认问题：resolved=已确认（可附答复）/ dismissed=无需确认 / pending=撤回
+  updateSecondRound: (reqId: string, data: { question: string; status: 'resolved' | 'dismissed' | 'pending'; answer?: string }) =>
+    api.patch<Requirement>(`/requirements/${reqId}/second-round`, data),
   batchNoConfirm: (reqId: string, pointIds: string[], sliceId?: string) =>
     api.post<Requirement>(`/requirements/${reqId}/confirmation-points/batch-no-confirm`, { point_ids: pointIds }, { params: sliceId ? { slice_id: sliceId } : undefined }),
   getAttachmentUrl: (id: string) => `/api/requirements/attachment/${id}`,
@@ -82,10 +91,10 @@ export const requirementsApi = {
   },
   syncFeishu: (projectId: string) =>
     api.post<Requirement[]>('/requirements/sync-feishu', null, { params: { project_id: projectId } }),
-  agentBoardProjects: () =>
-    api.get<{ id: string; name: string; status?: string }[]>('/requirements/external task system/projects'),
-  syncExternalTasks: (projectId: string, abProjectId?: string) =>
-    api.post<Requirement[]>('/requirements/sync-external task system', null, { params: { project_id: projectId, ab_project_id: abProjectId } }),
+  externalTaskProjects: () =>
+    api.get<{ id: string; name: string; status?: string }[]>('/requirements/external-task/projects'),
+  syncExternalTasks: (projectId: string, externalProjectId?: string) =>
+    api.post<Requirement[]>('/requirements/sync-external-task', null, { params: { project_id: projectId, external_project_id: externalProjectId } }),
 }
 
 // ─── Test Cases ───────────────────────────────────────────────────────────────
@@ -109,6 +118,10 @@ export const testCasesApi = {
   manualPass: (id: string) => api.post<TestCase>(`/testcases/${id}/manual-pass`),
   manualFail: (id: string) => api.post<TestCase>(`/testcases/${id}/manual-fail`),
   review: (id: string, action: string) => api.post<TestCase>(`/testcases/${id}/review`, { action }),
+  // 回归标记：clear=无需回归（清除） / adjusted=已调整或无需调整（需调整 → 需回归）
+  regressionFlag: (caseIds: string[], action: 'clear' | 'adjusted') =>
+    api.post<{ status: string; count: number }>('/testcases/regression-flag', { case_ids: caseIds, action }),
+  regressionContext: (id: string) => api.get<RegressionContext>(`/testcases/${id}/regression-context`),
   batchReview: (caseIds: string[], action: string) =>
     api.post<{ status: string; count: number }>('/testcases/batch-review', { case_ids: caseIds, action }),
   results: (id: string) => api.get<TestResult[]>(`/testcases/${id}/results`),
@@ -120,10 +133,11 @@ export const testCasesApi = {
     if (params.requirementId) qs.set('requirement_id', params.requirementId)
     return `/api/testcases/export?${qs.toString()}`
   },
-  importCases: (file: File, projectId: string, requirementId?: string) => {
+  importCases: (file: File, projectId: string, requirementName: string, requirementId?: string) => {
     const fd = new FormData()
     fd.append('file', file)
     fd.append('project_id', projectId)
+    fd.append('requirement_name', requirementName.trim())
     if (requirementId) fd.append('requirement_id', requirementId)
     return api.post<{ status: string; created: number; titles: string[] }>('/testcases/import', fd, {
       headers: { 'Content-Type': 'multipart/form-data' },
@@ -145,7 +159,7 @@ type ExecutionCreateInput = {
   target_device?: string | null   // App 指定真机 serial；不传走兜底默认设备
   env?: string                     // PC/Web 执行环境 sit(默认)/dev；缺该环境地址的端回退 SIT
   package_overrides?: Record<string, string>  // App 换测试包：{app端名: 包版本id}；执行前卸旧装新
-  // App 自动登录：{app端key: {env(选环境名), account(手机号), code(验证码,默认SIT码), tenant(期望租户,Android App), label(端名)}}
+  // App 自动登录：{app端key: {env(环境名), account(账号), code(验证码), tenant(期望租户), label(端名)}}
   app_login?: Record<string, { env?: string; account?: string; code?: string; tenant?: string; label?: string }>
 }
 
@@ -187,7 +201,7 @@ export const executionsApi = {
   appTenantSupport: (apps: string[]) =>
     api.get<Record<string, boolean>>('/executions/app-tenant-support', { params: { apps: apps.join(',') } }),
   create: (data: ExecutionCreateInput) => api.post<Execution>('/executions', data),
-  // App「更换测试包」下拉数据源：某 app 端可选的包版本（后端查 Jenkins 构建记录，按「<端名>」匹配）
+  // App「更换测试包」下拉数据源：某 app 端可选的包版本（后端查 Jenkins 构建记录，按「测试-<端名>」匹配）
   appPackages: (app: string) =>
     api.get<{ app: string; packages: { id: string; label: string; version?: string }[] }>(
       '/executions/app-packages', { params: { app } }),
@@ -437,17 +451,6 @@ export const experiencesApi = {
   runMerge: (project_id?: string) => api.post<{ merged: number }>('/experiences/maintenance/merge', null, { params: { project_id } }),
 }
 
-// ─── AI 质量闭环：代码事实图谱 ────────────────────────────────────────────────
-export const graphApi = {
-  scan: (payload: { trigger_mode: 'local_path' | 'repo_branch'; repo_label?: string; repo_path?: string; business_repo_id?: string; branch?: string; version?: string }) =>
-    api.post<{ status: string; version: string }>('/graph/scan', payload, { timeout: 0 }),
-  seedPages: (project_id?: string) => api.post<{ seeded: number }>('/graph/seed-pages', null, { params: { project_id } }),
-  nodes: (params?: { node_type?: string; repo?: string; q?: string; limit?: number }) =>
-    api.get<GraphNode[]>('/graph/nodes', { params }),
-  expand: (node: string, max_hops = 2) => api.get<GraphExpandResponse>('/graph/expand', { params: { node, max_hops } }),
-  stats: () => api.get<{ nodes: number; edges: number; by_type: Record<string, number> }>('/graph/stats'),
-}
-
 // ─── AI 质量闭环：硬规则编辑 + 发布报告 + 度量 ────────────────────────────────
 export type QualityRule = {
   id: string; name: string; match_tags: string[]; min_priority?: string | null
@@ -523,11 +526,16 @@ export const frameworksApi = {
 // ─── Auth ─────────────────────────────────────────────────────────────────────
 export const authApi = {
   verify: (token: string) => api.post<{ jwt: string; user: any }>('/auth/verify', { token }),
+  exchangeFeishu: (ticket: string) =>
+    api.post<{ jwt: string; user: any }>('/auth/feishu/exchange', { ticket }),
   login: (username: string, password: string) =>
     api.post<{ jwt: string; user: any }>('/auth/login', { username, password }),
   me: () => api.get<any>('/auth/me'),
-  // 公开:拿 SSO 对接认证地址(external task system 地址),未登录跳转发券入口用。
+  // 公开读取可选外部任务系统的 SSO 地址。
   ssoConfig: () => api.get<{ external_task_url: string }>('/auth/sso-config'),
+  feishuConfig: () => api.get<{ enabled: boolean; authorize_url: string }>('/auth/feishu/config'),
+  feishuAuthorizeUrl: (returnTo = '/') =>
+    `/api/auth/feishu/authorize?return_to=${encodeURIComponent(returnTo)}`,
 }
 
 // ─── Users ────────────────────────────────────────────────────────────────────
@@ -540,6 +548,32 @@ export const usersApi = {
     api.patch(`/users/${userId}/active`, { is_active }),
   setAiKey: (userId: string, ai_api_key: string | null) =>
     api.patch(`/users/${userId}/ai-key`, { ai_api_key }),
+}
+
+export type PlatformRole = {
+  id: string
+  key: string
+  name: string
+  menu_keys: string[]
+  is_system: boolean
+  user_count: number
+  created_at?: string | null
+}
+
+export type MenuCatalogItem = {
+  key: string
+  label: string
+  group: string
+  admin_only: boolean
+}
+
+export const rolesApi = {
+  list: () => api.get<PlatformRole[]>('/roles'),
+  menuCatalog: () => api.get<MenuCatalogItem[]>('/roles/menu-catalog'),
+  myAccess: () => api.get<any>('/roles/me'),
+  create: (data: { name: string; menu_keys: string[] }) => api.post<PlatformRole>('/roles', data),
+  update: (roleId: string, data: { name?: string; menu_keys?: string[] }) => api.patch<PlatformRole>(`/roles/${roleId}`, data),
+  remove: (roleId: string) => api.delete(`/roles/${roleId}`),
 }
 
 // ─── System Settings ──────────────────────────────────────────────────────────
@@ -572,6 +606,15 @@ export const systemApi = {
   setGuardianConfig: (data: { enabled: boolean; base_url: string; pat?: string }) =>
     api.put<GuardianConfig>('/system/guardian-config', data),
   pingGuardian: () => api.post<{ ok: boolean; detail: unknown }>('/system/guardian-ping'),
+}
+
+export type FeishuProjectConfig = { configured: boolean; mcp_url_masked: string; project_key: string }
+
+export const feishuProjectConfigApi = {
+  get: () => api.get<FeishuProjectConfig>('/system/feishu-project-config'),
+  set: (data: { mcp_url?: string; project_key: string }) =>
+    api.put<FeishuProjectConfig>('/system/feishu-project-config', data),
+  ping: () => api.post<{ ok: boolean; detail: string }>('/system/feishu-project-ping', undefined, { timeout: 60000 }),
 }
 
 export type GuardianConfig = {
@@ -613,6 +656,7 @@ export const codeImpactApi = {
   trigger: (payload: {
     trigger_mode: 'paste_diff' | 'local_path' | 'repo_branch'
     requirement_id?: string
+    project_id?: string
     diff_text?: string
     repo_label?: string
     repo_path?: string
@@ -621,18 +665,38 @@ export const codeImpactApi = {
     target_branch?: string
     commit_id?: string
     mr_id?: string
+    repos?: RepoTarget[]
   }) => api.post<ChangeImpactRecord>('/code-impact/analyze', payload, { timeout: 0 }),
+  // 可分析的仓库清单（以 Guardian 为准，平台不另行登记）
+  repos: () => api.get<GuardianRepo[]>('/code-impact/repos'),
+  // Guardian 代码图谱浏览：按名称找节点 / 一个节点依赖谁、被谁依赖
+  graphSearch: (repo: string, q: string) =>
+    api.get<{ matches: GraphBrowseNode[]; total: number }>('/code-impact/graph/search', { params: { repo, q } }),
+  graphNode: (repo: string, iri: string) =>
+    api.get<GraphNodeDetail>('/code-impact/graph/node', { params: { repo, iri } }),
+  // 按接口地址跨仓库定位（/service-api/x/y）：后端声明处 + 前端调用方
+  graphLocate: (q: string) => api.get<ApiLocateResult>('/code-impact/graph/locate', { params: { q } }),
+  graphApis: (repo: string) => api.get<RepoApiOverview>('/code-impact/graph/apis', { params: { repo } }),
   get: (impactId: string) => api.get<ChangeImpactRecord>(`/code-impact/${impactId}`),
-  listByRequirement: (requirementId?: string, limit = 50) =>
-    api.get<ChangeImpactRecord[]>('/code-impact', { params: { requirement_id: requirementId, limit } }),
+  listByRequirement: (requirementId?: string, limit = 50, projectId?: string) =>
+    api.get<ChangeImpactRecord[]>('/code-impact', { params: { requirement_id: requirementId, project_id: projectId, limit } }),
   reportUrl: (impactId: string) => `/api/code-impact/${impactId}/report.md`,
+  // 重跑匹配存量 + 缺口用例生成；已生成过的需 force（新用例与需求已有用例去重）。
+  // 带 scenarioIds：只为选中的回归范围生成，结果累加
+  generateCases: (impactId: string, force = false, scenarioIds?: string[]) =>
+    api.post<{ impact_id: string; status: string }>(`/code-impact/${impactId}/generate-cases`,
+      scenarioIds?.length ? { scenario_ids: scenarioIds } : null, { params: force ? { force: true } : undefined }),
+  // 只重新匹配存量用例（刷新命中与回归标记，不生成）
+  rematch: (impactId: string) => api.post<{ impact_id: string; status: string }>(`/code-impact/${impactId}/rematch`),
+  // 本次变更要回归的用例（需调整/需回归/本次生成）
+  cases: (impactId: string) => api.get<ImpactCase[]>(`/code-impact/${impactId}/cases`),
 }
 
-// ─── 被测业务仓库登记（代码变更分析「下拉选仓库」数据源）─────────────────────────
+// ─── 被测业务仓库登记（代码变更分析「下拉选仓库」数据源；只做标识，代码由 Guardian 拉取）──
 export const businessRepoApi = {
   list: (projectId?: string) =>
     api.get<BusinessRepo[]>('/business-repos', { params: projectId ? { project_id: projectId } : undefined }),
-  create: (payload: { name: string; git_url: string; default_branch?: string; token?: string; project_id?: string }) =>
+  create: (payload: { name: string; git_url: string; default_branch?: string; project_id?: string }) =>
     api.post<BusinessRepo>('/business-repos', payload),
   remove: (id: string) => api.delete(`/business-repos/${id}`),
 }

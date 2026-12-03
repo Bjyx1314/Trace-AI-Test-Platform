@@ -1,6 +1,6 @@
 import type { ThemeConfig } from 'antd'
 
-// ─── Trace AI 设计语言（claude design 重设计落地）──────────────────────────
+// ─── TraceAI Test Platform 设计语言────────────────────────────────────────
 // 主色：Anthropic 橙(clay)；中性背景 #F7F9FB；卡片白底精致描边 + 轻投影；数字用等宽字体。
 export const PRIMARY_COLOR = '#D97757'        // 主色 brand-solid（橙·clay）
 export const PRIMARY_DEEP = '#B5600A'         // brand-text：品牌色文字/链接/激活

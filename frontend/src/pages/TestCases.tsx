@@ -47,38 +47,43 @@ function BarGroup({
 }) {
   if (!data || data.length === 0) return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无数据" style={{ padding: 8 }} />
   const max = Math.max(1, ...data.map((d) => d.count))
+  const itemMinWidth = priority ? 72 : 64
+  const contentMinWidth = data.length * itemMinWidth + Math.max(0, data.length - 1) * gap + 24
   return (
     <>
-      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'flex-end', gap, height: 100, padding: '0 8px' }}>
-        {data.map((d, i) => {
-          const total = d.count || 0
-          const auto = d.auto || 0
-          const manual = d.manual || 0
-          const notrun = Math.max(0, total - auto - manual)
-          const barH = Math.max(8, Math.round((total / max) * 90))
-          const seg = (n: number) => (total ? Math.round((barH * n) / total) : 0)
-          const hA = seg(auto), hM = seg(manual)
-          const hN = Math.max(0, barH - hA - hM)
-          const c = colorFor(d.key, i)
-          const title = `${d.key ?? '未分类'}：自动 ${auto} · 手动 ${manual} · 未执行 ${notrun}`
-          return (
-            <div key={i} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
-              <span style={{ fontSize: 12, fontWeight: 600, fontFamily: MONO_FONT, color: c.text }}>{total}</span>
-              <div title={title} style={{ width: 38, height: barH, borderRadius: '6px 6px 2px 2px', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
-                {hN > 0 && <div onClick={() => onBar(d)} style={{ height: hN, background: K_NOTRUN, cursor: 'pointer' }} />}
-                {hM > 0 && <div onClick={() => onBar(d, 'manual')} style={{ height: hM, background: K_MANUAL, cursor: 'pointer' }} />}
-                {hA > 0 && <div onClick={() => onBar(d, 'auto')} style={{ height: hA, background: K_AUTO, cursor: 'pointer' }} />}
+      <div style={{ width: '100%', overflowX: 'auto', overflowY: 'hidden', padding: '2px 0 6px', scrollbarWidth: 'thin', overscrollBehaviorX: 'contain' }}>
+        <div style={{ display: 'grid', gridAutoFlow: 'column', gridAutoColumns: `minmax(${itemMinWidth}px, 1fr)`, alignItems: 'end', columnGap: gap, minWidth: `max(100%, ${contentMinWidth}px)`, minHeight: 128, padding: '0 12px', boxSizing: 'border-box' }}>
+          {data.map((d, i) => {
+            const total = d.count || 0
+            const auto = d.auto || 0
+            const manual = d.manual || 0
+            const notrun = Math.max(0, total - auto - manual)
+            const barH = Math.max(8, Math.round((total / max) * 90))
+            const seg = (n: number) => (total ? Math.round((barH * n) / total) : 0)
+            const hA = seg(auto), hM = seg(manual)
+            const hN = Math.max(0, barH - hA - hM)
+            const c = colorFor(d.key, i)
+            const label = d.key ?? '未分类'
+            const title = `${label}：自动 ${auto} · 手动 ${manual} · 未执行 ${notrun}`
+            return (
+              <div key={`${label}-${i}`} style={{ minWidth: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
+                <span style={{ fontSize: 12, fontWeight: 600, fontFamily: MONO_FONT, color: c.text }}>{total}</span>
+                <div title={title} style={{ width: 38, height: barH, flexShrink: 0, borderRadius: '6px 6px 2px 2px', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+                  {hN > 0 && <div onClick={() => onBar(d)} style={{ height: hN, background: K_NOTRUN, cursor: 'pointer' }} />}
+                  {hM > 0 && <div onClick={() => onBar(d, 'manual')} style={{ height: hM, background: K_MANUAL, cursor: 'pointer' }} />}
+                  {hA > 0 && <div onClick={() => onBar(d, 'auto')} style={{ height: hA, background: K_AUTO, cursor: 'pointer' }} />}
+                </div>
+                {priority ? (
+                  <span title={label} onClick={() => onBar(d)} style={{ cursor: 'pointer', fontSize: 11, fontWeight: 600, padding: '1px 8px', borderRadius: 999, background: c.bar + '22', color: c.text }}>{label}</span>
+                ) : (
+                  <span title={label} onClick={() => onBar(d)} style={{ cursor: 'pointer', fontSize: 10.5, color: '#64748B', fontFamily: MONO_FONT, whiteSpace: 'nowrap', width: '100%', overflow: 'hidden', textOverflow: 'ellipsis', textAlign: 'center' }}>{label}</span>
+                )}
               </div>
-              {priority ? (
-                <span onClick={() => onBar(d)} style={{ cursor: 'pointer', fontSize: 11, fontWeight: 600, padding: '1px 8px', borderRadius: 999, background: c.bar + '22', color: c.text }}>{d.key}</span>
-              ) : (
-                <span onClick={() => onBar(d)} style={{ cursor: 'pointer', fontSize: 10.5, color: '#64748B', fontFamily: MONO_FONT, whiteSpace: 'nowrap', maxWidth: 80, overflow: 'hidden', textOverflow: 'ellipsis' }}>{d.key ?? '未分类'}</span>
-              )}
-            </div>
-          )
-        })}
+            )
+          })}
+        </div>
       </div>
-      <div style={{ display: 'flex', justifyContent: 'center', gap: 16, marginTop: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'center', flexWrap: 'wrap', gap: '6px 16px', marginTop: 8 }}>
         {[['自动测试', K_AUTO], ['手动测试', K_MANUAL], ['未执行', K_NOTRUN]].map(([l, col]) => (
           <span key={l} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11, color: '#64748B' }}>
             <i style={{ width: 9, height: 9, borderRadius: 2, background: col, display: 'inline-block' }} />{l}
@@ -173,7 +178,7 @@ export default function TestCases() {
           <Row gutter={[14, 14]}>
             {charts.map(({ key, title, icon, iconColor, paramKey, gap, priority, getId }) => (
               <Col xs={24} lg={12} key={key}>
-                <Card bordered={false} style={PANEL_CARD_STYLE} styles={{ body: { padding: '20px 22px' } }}>
+                <Card bordered={false} style={{ ...PANEL_CARD_STYLE, overflow: 'hidden' }} styles={{ body: { padding: '20px 22px', minWidth: 0 } }}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 18 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                       <span className="ms" style={{ fontSize: 18, color: iconColor }}>{icon}</span>

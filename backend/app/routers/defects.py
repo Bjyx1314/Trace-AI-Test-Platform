@@ -1,4 +1,4 @@
-﻿"""缺陷列表/详情/状态更新 —— Agent5(DefectDiagnostician)输出的复核与流转。"""
+"""缺陷列表/详情/状态更新 —— Agent5(DefectDiagnostician)输出的复核与流转。"""
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -56,18 +56,18 @@ def _compose_bug_desc(defect: Defect) -> str:
 
 
 async def _external_task_project_ids(db: AsyncSession, defect: Defect) -> list[str] | None:
-    """缺陷关联需求若来自 external task system，用其项目作为缺陷归属项目。"""
+    """缺陷关联需求若来自外部任务系统，用其项目作为缺陷归属项目。"""
     tc = await db.get(TestCase, defect.test_case_id)
     if tc and tc.requirement_id:
         req = await db.get(Requirement, tc.requirement_id)
         if req and req.source == "external_task" and req.source_record_id:
-            # 需求同步时若记录了 external task system 项目，可在此带上；当前以需求关联表达，项目可空
+            # 需求同步时若记录了外部任务系统项目，可在此带上；当前以需求关联表达，项目可空
             pass
     return None
 
 
 async def _related_ab_requirement(db: AsyncSession, defect: Defect) -> str | None:
-    """缺陷关联的 external task system 需求 id（用平台需求的 source_record_id）。"""
+    """缺陷关联的外部任务系统需求 id（用平台需求的 source_record_id）。"""
     tc = await db.get(TestCase, defect.test_case_id)
     if tc and tc.requirement_id:
         req = await db.get(Requirement, tc.requirement_id)
@@ -127,7 +127,7 @@ async def update_defect(
     for k, v in body.model_dump(exclude_unset=True, exclude_none=True).items():
         setattr(defect, k, v)
 
-    # 缺陷确认 → 建单：优先 external task system(配了 API Key)，否则回退飞书
+    # 缺陷确认 → 建单：优先外部任务系统（配了 API Key），否则回退飞书
     already_ticketed = defect.external_ticket_id or defect.feishu_ticket_id
     if defect.status == "confirmed" and not already_ticketed:
         if external_tasks.is_configured():
@@ -157,7 +157,7 @@ async def update_defect(
             except Exception as e:
                 raise HTTPException(502, f"缺陷确认建单失败：{e}")
 
-    # 忽略 / 标记重复 → 回写 external task system 单据状态(best-effort，不阻断本地流转)
+    # 忽略 / 标记重复 → 回写外部任务系统单据状态（best-effort，不阻断本地流转）
     if defect.status in ("ignored", "duplicate") and defect.external_ticket_id and external_tasks.is_configured():
         try:
             note = "测试平台标记为重复" if defect.status == "duplicate" else None

@@ -66,12 +66,14 @@ The open-source edition is intentionally generic, deployable, and extensible. It
 
 This open-source update syncs the latest platform capabilities and prepares the repository for public use with generic configuration and privacy cleanup. Highlights include:
 
-- Added quality-loop capabilities such as covered items, quality rules, experience mining, code impact analysis, test data preparation, page cache, and execution evidence.
-- Improved execution routing across API, Web, and App channels, reducing reliance on historical platform names or private environment assumptions.
-- Enhanced the Web runner with new-window adoption and expanded App execution support, including login recipes, navigation recipes, OCR helpers, and remote execution support.
-- Converted external task systems, interface login, Web login, and automation framework bindings into generic configuration-driven integrations.
-- Removed business-specific examples, private paths, real accounts, login state files, uploads, build artifacts, and local caches from the public repository surface.
-- Updated bilingual documentation, configuration notes, deployment scripts, and security reminders for first-time self-hosted evaluation.
+- Added Guardian-backed multi-repository change sets, dependency impact analysis, and code graph summaries without storing repository credentials in TraceAI.
+- Connected code impact results to regression scope and testcase assets, including regression/adjustment flags and impacted-case generation.
+- Added administrator-managed roles and menu permissions.
+- Added optional Feishu OAuth with stable mapping to existing platform users; the entry stays hidden until credentials are configured.
+- Added a direct AI testcase import API for tools such as Cursor and Codex; callers only need a requirement name and clearly described scenarios and steps.
+- Fixed testcase dashboard overflow and added requirement status rollups and post-login return routing.
+- Kept organization-specific efficiency analytics, iteration planning, internal alerts, and private business domains outside the open-source edition.
+- Completed public-repository generalization, secret scanning, full backend tests, and a production frontend build.
 
 ## Core Modules
 
@@ -120,6 +122,8 @@ See the [architecture document](docs/architecture.md) for details and [CHANGELOG
 | [Deployment](docs/deployment.md) | Server and shared-environment deployment |
 | [Contributing](CONTRIBUTING.md) | Preparing changes or pull requests |
 | [Security](SECURITY.md) | Security reporting and deployment baseline |
+| [AI Testcase Import API](docs/AI_TESTCASE_IMPORT_API.md) | Let AI tools import structured testcases directly |
+| [TraceAI and Guardian Boundaries](docs/代码变更分析-TraceAI与Guardian职责边界.md) | Configure multi-repository code impact analysis |
 
 ## Screenshots
 

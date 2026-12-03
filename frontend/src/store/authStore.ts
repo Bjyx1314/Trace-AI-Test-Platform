@@ -1,15 +1,20 @@
-﻿import { create } from 'zustand'
+import { create } from 'zustand'
 
 export interface PlatformUser {
-  sub: string          // external_task_user_id
-  role: 'admin' | 'user'
-  name: string
-  email: string
+  id?: string
+  sub?: string          // external_task_user_id 或其他稳定登录主体
+  role: string
+  role_name?: string
+  menu_keys?: string[]
+  name?: string
+  email?: string
+  username?: string
 }
 
 interface AuthStore {
   user: PlatformUser | null
   isAdmin: boolean
+  menuKeys: string[]
   setUser: (u: PlatformUser | null) => void
   logout: () => void
 }
@@ -17,11 +22,12 @@ interface AuthStore {
 export const useAuthStore = create<AuthStore>((set) => ({
   user: null,
   isAdmin: false,
-  setUser: (u) => set({ user: u, isAdmin: u?.role === 'admin' }),
+  menuKeys: [],
+  setUser: (u) => set({ user: u, isAdmin: u?.role === 'admin', menuKeys: u?.menu_keys || [] }),
   logout: () => {
     localStorage.removeItem('platform_jwt')
     localStorage.removeItem('platform_user')
-    set({ user: null, isAdmin: false })
+    set({ user: null, isAdmin: false, menuKeys: [] })
   },
 }))
 

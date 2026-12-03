@@ -4,6 +4,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import or_, select
 from app.database import get_db
@@ -202,7 +203,8 @@ async def create_slice(req_id: str, body: SliceCreate, db: AsyncSession = Depend
 
 
 @router.patch("/slices/{slice_id}", response_model=SliceOut)
-async def update_slice(slice_id: str, body: SliceUpdate, db: AsyncSession = Depends(get_db)):
+async def update_slice(slice_id: str, body: SliceUpdate, db: AsyncSession = Depends(get_db),
+                       _: dict = Depends(get_current_user)):
     """改切片的范围名/范围/归属人。"""
     sl = await db.get(RequirementSlice, slice_id)
     if not sl:
@@ -221,7 +223,8 @@ async def update_slice(slice_id: str, body: SliceUpdate, db: AsyncSession = Depe
 
 
 @router.delete("/slices/{slice_id}", status_code=200)
-async def delete_slice(slice_id: str, db: AsyncSession = Depends(get_db)):
+async def delete_slice(slice_id: str, db: AsyncSession = Depends(get_db),
+                       _: dict = Depends(get_current_user)):
     """删除切片：默认全文切片不可删；其下用例解绑(slice_id 置空，仍属该需求)。"""
     sl = await db.get(RequirementSlice, slice_id)
     if not sl:
@@ -525,7 +528,7 @@ async def sync_feishu_requirement_by_link(project_id: str, body: FeishuLinkSyncR
     return req
 
 
-@router.get("/external task system/projects")
+@router.get("/external-task/projects")
 async def external_task_projects():
     """列出 external task system 可见项目，供选择同步源。"""
     try:
@@ -536,16 +539,16 @@ async def external_task_projects():
         raise HTTPException(502, f"获取 external task system 项目失败：{e}")
 
 
-@router.post("/sync-external task system", response_model=list[RequirementOut], status_code=201)
+@router.post("/sync-external-task", response_model=list[RequirementOut], status_code=201)
 async def sync_external_task_requirements(
     project_id: str,
-    ab_project_id: str | None = None,
+    external_project_id: str | None = None,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     """从 external task system 批量同步需求(type=requirement)到指定平台项目，按 id 去重，source=external_task。"""
     try:
-        records = await external_tasks.fetch_requirements(ab_project_id)
+        records = await external_tasks.fetch_requirements(external_project_id)
     except ExternalTaskError as e:
         raise HTTPException(400, str(e))
     except Exception as e:
@@ -741,7 +744,8 @@ async def get_requirement_detail(req_id: str, db: AsyncSession = Depends(get_db)
 
 
 @router.patch("/{req_id}", response_model=RequirementOut)
-async def update_requirement(req_id: str, body: RequirementUpdate, db: AsyncSession = Depends(get_db)):
+async def update_requirement(req_id: str, body: RequirementUpdate, db: AsyncSession = Depends(get_db),
+                             _: dict = Depends(get_current_user)):
     req = await db.get(Requirement, req_id)
     if not req:
         raise HTTPException(404, "Requirement not found")
@@ -753,7 +757,8 @@ async def update_requirement(req_id: str, body: RequirementUpdate, db: AsyncSess
 
 
 @router.post("/{req_id}/recompute-secondary-features")
-async def recompute_secondary_features(req_id: str, db: AsyncSession = Depends(get_db)):
+async def recompute_secondary_features(req_id: str, db: AsyncSession = Depends(get_db),
+                                       _: dict = Depends(get_current_user)):
     """从需求原文重新提取二级功能并回填该需求下用例的 secondary_feature(脑图分组)。不动用例内容/source_issue_point。"""
     req = await db.get(Requirement, req_id)
     if not req:
@@ -764,7 +769,8 @@ async def recompute_secondary_features(req_id: str, db: AsyncSession = Depends(g
 
 
 @router.post("/{req_id}/complete", response_model=RequirementOut)
-async def complete_requirement(req_id: str, db: AsyncSession = Depends(get_db)):
+async def complete_requirement(req_id: str, db: AsyncSession = Depends(get_db),
+                               _: dict = Depends(get_current_user)):
     """手动将需求标记为已完成。"""
     req = await db.get(Requirement, req_id)
     if not req:
@@ -779,6 +785,7 @@ async def complete_requirement(req_id: str, db: AsyncSession = Depends(get_db)):
 async def update_confirmation_point(
     req_id: str, point_id: str, body: ConfirmationPointUpdate,
     slice_id: str | None = None, db: AsyncSession = Depends(get_db),
+    _: dict = Depends(get_current_user),
 ):
     req = await db.get(Requirement, req_id)
     if not req:
@@ -816,10 +823,47 @@ async def update_confirmation_point(
     return req
 
 
+class SecondRoundUpdate(BaseModel):
+    question: str
+    status: str  # resolved（已确认，可附答复）/ dismissed（无需确认）/ pending（撤回）
+    answer: str | None = None
+
+
+@router.patch("/{req_id}/second-round", response_model=RequirementOut)
+async def update_second_round_question(req_id: str, body: SecondRoundUpdate, db: AsyncSession = Depends(get_db),
+                                       current_user: dict = Depends(get_current_user)):
+    """处理代码影响分析追加的二轮待确认问题（analysis_result.pending_second_round），按问题原文定位。"""
+    if body.status not in ("resolved", "dismissed", "pending"):
+        raise HTTPException(400, "status 只能是 resolved / dismissed / pending")
+    req = await db.get(Requirement, req_id)
+    if not req:
+        raise HTTPException(404, "Requirement not found")
+    analysis_result = copy.deepcopy(req.analysis_result or {})
+    items = analysis_result.get("pending_second_round") or []
+    for i, q in enumerate(items):
+        text = q.get("question") if isinstance(q, dict) else q
+        if text != body.question:
+            continue
+        item = dict(q) if isinstance(q, dict) else {"question": q}
+        item["status"] = body.status
+        item["answer"] = ((body.answer or "").strip() or None) if body.status == "resolved" else None
+        item["handled_by"] = None if body.status == "pending" else (current_user or {}).get("name")
+        items[i] = item
+        break
+    else:
+        raise HTTPException(404, "待确认问题不存在")
+    analysis_result["pending_second_round"] = items
+    req.analysis_result = analysis_result
+    await db.commit()
+    await db.refresh(req)
+    return req
+
+
 @router.post("/{req_id}/confirmation-points/batch-no-confirm", response_model=RequirementOut)
 async def batch_no_confirm_points(
     req_id: str, body: BatchNoConfirmRequest,
     slice_id: str | None = None, db: AsyncSession = Depends(get_db),
+    _: dict = Depends(get_current_user),
 ):
     """批量将指定确认点标记为无需确认。非默认切片在切片自己的分析结果上操作。"""
     req = await db.get(Requirement, req_id)
@@ -850,7 +894,8 @@ async def batch_no_confirm_points(
 
 
 @router.delete("/{req_id}", status_code=204)
-async def delete_requirement(req_id: str, db: AsyncSession = Depends(get_db)):
+async def delete_requirement(req_id: str, db: AsyncSession = Depends(get_db),
+                             _: dict = Depends(get_current_user)):
     req = await db.get(Requirement, req_id)
     if not req:
         raise HTTPException(404, "Requirement not found")

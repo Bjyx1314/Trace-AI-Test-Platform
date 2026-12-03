@@ -15,6 +15,9 @@ class Settings(BaseSettings):
     feishu_webhook_url: Optional[str] = None
     feishu_app_id: Optional[str] = None
     feishu_app_secret: Optional[str] = None
+    # 网页 OAuth 登录。redirect_uri 留空时按当前请求域名生成 /api/auth/feishu/callback。
+    feishu_oauth_redirect_uri: Optional[str] = None
+    feishu_oauth_scope: str = ""
     feishu_bitable_app_token: Optional[str] = None
     feishu_requirements_table_id: Optional[str] = None
     feishu_defects_table_id: Optional[str] = None
@@ -81,7 +84,6 @@ class Settings(BaseSettings):
     framework_workspace: str = "./framework_repos"  # 框架仓库本地 checkout 根目录
 
     # ── AI 质量闭环：代码影响分析（platform mode 直跑 skill）──────
-    business_repo_workspace: str = "./business_repos"  # 被测业务仓库 checkout 根目录
     skills_dir: str = "../deploy/skills"               # vendored skill 目录（含 code-change-test-impact / code-graph-scan）
     code_impact_timeout_sec: int = 900                 # skill 分析超时（方案 8.2：15min，超时不阻塞）
     code_graph_timeout_sec: int = 1800                 # 全量图谱扫描超时（比增量分析长）

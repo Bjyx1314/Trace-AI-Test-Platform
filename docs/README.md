@@ -16,6 +16,10 @@ This directory contains the main usage guides, deployment notes, and architectur
    适合部署到服务器、共享环境或准备正式落地。
 5. [页面截图说明](images/README.md)
    适合维护 README 和 quick start 中使用的页面截图。
+6. [AI 用例导入接口](AI_TESTCASE_IMPORT_API.md)
+   适合把完整调用说明直接交给 Cursor、Codex 等 AI 工具。
+7. [TraceAI 与 Guardian 职责边界](代码变更分析-TraceAI与Guardian职责边界.md)
+   适合配置多仓库代码变更和依赖影响分析。
 
 ## 按场景查找
 
@@ -24,6 +28,8 @@ This directory contains the main usage guides, deployment notes, and architectur
 - 想理解系统结构：看 [架构文档](architecture.md)
 - 想部署到正式环境：看 [生产部署](deployment.md)
 - 想更新截图或文档素材：看 [页面截图说明](images/README.md)
+- 想让 AI 直接导入用例：看 [AI 用例导入接口](AI_TESTCASE_IMPORT_API.md)
+- 想接入代码影响分析：看 [TraceAI 与 Guardian 职责边界](代码变更分析-TraceAI与Guardian职责边界.md)
 
 ## For English Readers
 

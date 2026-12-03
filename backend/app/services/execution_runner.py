@@ -21,7 +21,7 @@ from app.models import Execution, TestResult, TestCase, Requirement, Project
 from app.services.runners.base import RunContext, RunOutcome
 from app.services.runners.factory import build_runner
 from app.services.defect_review import create_defect_for_failure, resolve_open_defects_for_case
-from app.services import execution_control
+from app.services import execution_control, regression_flags
 
 logger = logging.getLogger(__name__)
 
@@ -556,6 +556,7 @@ async def run_execution(execution_id: str, case_ids: list[str], run_mode: str = 
                         tc.last_status = outcome.status
                         if outcome.status == "passed":
                             tc.in_library = True  # 执行通过：纳入用例库(单向，永久保留)
+                            regression_flags.on_passed(tc)  # 回归已跑通，清掉代码变更打的回归标记
 
                         # 执行证据回填 covered_items.coverage_status（方案 MVP：checked_points → 覆盖矩阵）
                         if outcome.checked_points and tc.covered_items:

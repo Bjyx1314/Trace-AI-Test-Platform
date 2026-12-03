@@ -1,4 +1,4 @@
-/* ─── Trace AI 设计语言 全局样式 ──────────────────────────────────────── */
+/* ─── TraceAI Test Platform 设计语言 全局样式 ────────────────────────── */
 
 :root {
   --brand: #D97757;
@@ -154,3 +154,12 @@ html.ms-ready .ms { visibility: visible; }
 }
 ::-webkit-scrollbar-thumb:hover { background: #C2CCD4; }
 ::-webkit-scrollbar-track { background: transparent; }
+
+/* 登录页布局：品牌区按视口比例收放，窄屏隐藏品牌区，只留登录卡片 */
+.qx-login-brand { width: clamp(360px, 38vw, 520px); }
+@media (max-width: 860px) {
+  .qx-login-brand { display: none !important; }
+}
+@media (max-width: 480px) {
+  .qx-login-card { padding: 28px 20px 20px !important; box-shadow: none !important; }
+}

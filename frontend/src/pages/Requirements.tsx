@@ -45,8 +45,8 @@ export default function Requirements() {
   const [searchText, setSearchText] = useState('')
   const [appliedSearch, setAppliedSearch] = useState('')
   const [batchSyncing, setBatchSyncing] = useState(false)
-  const [abProjects, setAbProjects] = useState<{ id: string; name: string }[]>([])
-  const [abProjectId, setAbProjectId] = useState<string | undefined>(undefined)
+  const [externalProjects, setExternalProjects] = useState<{ id: string; name: string }[]>([])
+  const [externalProjectId, setExternalProjectId] = useState<string | undefined>(undefined)
   const [projectFilter, setProjectFilter] = useState<string | undefined>(undefined)
   const [iterationFilter, setIterationFilter] = useState<string | undefined>(undefined)
   const [sliceMap, setSliceMap] = useState<Record<string, any[]>>({})  // 展开时懒加载各需求的切片(负责范围)
@@ -156,7 +156,7 @@ export default function Requirements() {
     if (!currentProject) return
     setBatchSyncing(true)
     try {
-      const r = await requirementsApi.syncExternalTasks(currentProject.id, abProjectId || undefined)
+      const r = await requirementsApi.syncExternalTasks(currentProject.id, externalProjectId || undefined)
       message.success(`已从 external task system 同步 ${r.data.length} 条需求`)
       setFeishuModalOpen(false)
       load()
@@ -167,12 +167,12 @@ export default function Requirements() {
     }
   }
 
-  const loadAbProjects = async () => {
+  const loadExternalProjects = async () => {
     try {
-      const r = await requirementsApi.agentBoardProjects()
-      setAbProjects(r.data || [])
+      const r = await requirementsApi.externalTaskProjects()
+      setExternalProjects(r.data || [])
     } catch {
-      setAbProjects([])
+      setExternalProjects([])
     }
   }
 
@@ -357,7 +357,7 @@ export default function Requirements() {
       </Modal>
 
       <Modal title="同步需求" open={feishuModalOpen} onCancel={() => setFeishuModalOpen(false)} footer={null}
-        afterOpenChange={(open) => { if (open) loadAbProjects() }}>
+        afterOpenChange={(open) => { if (open) loadExternalProjects() }}>
         <Space direction="vertical" style={{ width: '100%' }} size="middle">
           <div>
             <Typography.Text strong>按飞书文档链接同步单条需求</Typography.Text>
@@ -377,9 +377,9 @@ export default function Requirements() {
                 style={{ flex: 1 }}
                 allowClear
                 placeholder="选择 external task system 项目（不选=全部可见需求）"
-                value={abProjectId}
-                onChange={(v) => setAbProjectId(v)}
-                options={abProjects.map((p) => ({ value: p.id, label: p.name }))}
+                value={externalProjectId}
+                onChange={(v) => setExternalProjectId(v)}
+                options={externalProjects.map((p) => ({ value: p.id, label: p.name }))}
               />
               <Button type="primary" icon={<CloudSyncOutlined />} onClick={handleBatchSync} loading={batchSyncing}>
                 同步

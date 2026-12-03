@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.dependencies import get_current_user
+from app.dependencies import get_current_user, require_admin
 from app.models import DataObjectSchema, DataCapability, DataScenario
 
 router = APIRouter(prefix="/api", tags=["data-registries"])
@@ -43,7 +43,7 @@ async def list_schemas(db: AsyncSession = Depends(get_db), user: dict = Depends(
 
 
 @router.post("/data-object-schemas")
-async def upsert_schema(body: dict, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+async def upsert_schema(body: dict, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin)):
     data = {k: v for k, v in (body or {}).items() if k in _SCHEMA_WRITABLE}
     dt, ver = str(data.get("data_type") or "").strip(), str(data.get("schema_version") or "").strip()
     if not dt or not ver:
@@ -67,7 +67,7 @@ async def list_capabilities(db: AsyncSession = Depends(get_db), user: dict = Dep
 
 
 @router.post("/data-capabilities")
-async def upsert_capability(body: dict, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+async def upsert_capability(body: dict, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin)):
     """注册/更新能力（DRAFT）。按 capability_id+version 幂等。"""
     data = {k: v for k, v in (body or {}).items() if k in _CAP_WRITABLE}
     cid, ver = str(data.get("capability_id") or "").strip(), str(data.get("version") or "").strip()
@@ -86,7 +86,7 @@ async def upsert_capability(body: dict, db: AsyncSession = Depends(get_db), user
 
 @router.post("/data-capabilities/{cap_id}/activate")
 async def activate_capability(cap_id: str, env: str = "sit", force: bool = False,
-                              db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+                              db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin)):
     """激活能力：先【真跑一次】试运行认证，通过才置 ACTIVE+APPROVED。
 
     原来这里只是改个状态、从不验证，于是"已认证"的能力可能根本调不通，等到造数时才炸。
@@ -112,7 +112,7 @@ async def activate_capability(cap_id: str, env: str = "sit", force: bool = False
 
 
 @router.post("/data-capabilities/{cap_id}/disable")
-async def disable_capability(cap_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+async def disable_capability(cap_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin)):
     row = await db.get(DataCapability, cap_id)
     if not row:
         raise HTTPException(404, "能力不存在")
@@ -122,7 +122,7 @@ async def disable_capability(cap_id: str, db: AsyncSession = Depends(get_db), us
 
 
 @router.delete("/data-capabilities/{cap_id}")
-async def delete_capability(cap_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+async def delete_capability(cap_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin)):
     row = await db.get(DataCapability, cap_id)
     if not row:
         raise HTTPException(404, "能力不存在")
@@ -134,11 +134,14 @@ async def delete_capability(cap_id: str, db: AsyncSession = Depends(get_db), use
 @router.get("/data-scenarios")
 async def list_scenarios(db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
     rows = (await db.execute(select(DataScenario).order_by(DataScenario.scenario_id))).scalars().all()
-    return [_dump(r, _SCN_COLS) for r in rows]
+    visible_cols = _SCN_COLS if user.get("role") == "admin" else tuple(
+        col for col in _SCN_COLS if col != "credentials"
+    )
+    return [_dump(r, visible_cols) for r in rows]
 
 
 @router.post("/data-scenarios")
-async def upsert_scenario(body: dict, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+async def upsert_scenario(body: dict, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin)):
     data = {k: v for k, v in (body or {}).items() if k in _SCN_WRITABLE}
     sid, ver = str(data.get("scenario_id") or "").strip(), str(data.get("version") or "").strip()
     if not sid or not ver:
@@ -155,7 +158,7 @@ async def upsert_scenario(body: dict, db: AsyncSession = Depends(get_db), user: 
 
 
 @router.post("/data-scenarios/{scn_id}/publish")
-async def publish_scenario(scn_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+async def publish_scenario(scn_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin)):
     """发布场景（ACTIVE）。postconditions 覆盖 guarantees 的门禁校验随执行引擎到位后接。"""
     row = await db.get(DataScenario, scn_id)
     if not row:
@@ -166,7 +169,7 @@ async def publish_scenario(scn_id: str, db: AsyncSession = Depends(get_db), user
 
 
 @router.delete("/data-scenarios/{scn_id}")
-async def delete_scenario(scn_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+async def delete_scenario(scn_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(require_admin)):
     row = await db.get(DataScenario, scn_id)
     if not row:
         raise HTTPException(404, "场景不存在")

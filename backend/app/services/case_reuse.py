@@ -77,6 +77,7 @@ async def mark_cases_need_adjust_by_page(db: AsyncSession, project_id: str, url_
         if any(url_pattern and url_pattern in str(n) for n in nodes):
             if tc.regression_flag != "need_adjust":
                 tc.regression_flag = "need_adjust"
+                tc.regression_impact_id = None  # 页面结构变化打的，不属于任何代码影响分析
                 marked += 1
     if marked:
         await db.commit()

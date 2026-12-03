@@ -1,7 +1,7 @@
 ﻿from __future__ import annotations
 from datetime import datetime
-from typing import Any, Optional
-from pydantic import BaseModel, Field
+from typing import Any, Literal, Optional
+from pydantic import BaseModel, Field, field_validator
 
 
 # ── Project ────────────────────────────────────────────────────────────────
@@ -150,6 +150,7 @@ class CoveredItem(BaseModel):
 class TestCaseCreate(BaseModel):
     project_id: str
     requirement_id: Optional[str] = None
+    requirement_name: Optional[str] = None
     product_line: Optional[str] = None
     source_req_id: Optional[str] = None
     modules: list[str] = Field(default_factory=list)
@@ -177,6 +178,7 @@ class TestCaseOut(TestCaseCreate):
     affected_page_nodes: Optional[list] = None
     affected_api_nodes: Optional[list] = None
     regression_flag: Optional[str] = None
+    regression_impact_id: Optional[str] = None
     last_status: str
     script: Optional[str] = None
     script_path: Optional[str] = None
@@ -187,10 +189,127 @@ class TestCaseOut(TestCaseCreate):
     similar_case_id: Optional[str] = None
     similar_case_case_id: Optional[str] = None  # computed: similar case's display ID
     similar_case_title: Optional[str] = None    # computed: similar case's title
+    requirement_title: Optional[str] = None     # computed: 归属需求标题
     deleted_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
     model_config = {"from_attributes": True}
+
+
+class AiTestCaseStepInput(BaseModel):
+    """AI 导入用例的普通操作步骤；不接收平台内部判定锚点。"""
+    action: str = Field(min_length=1, max_length=2000)
+    expected: str = Field(default="", max_length=4000)
+
+    @field_validator("action")
+    @classmethod
+    def strip_action(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("操作步骤不能为空")
+        return value
+
+    @field_validator("expected")
+    @classmethod
+    def strip_expected(cls, value: str) -> str:
+        return value.strip()
+
+
+class AiTestCaseInput(BaseModel):
+    """给外部 AI 使用的精简用例结构。"""
+    title: str = Field(min_length=1, max_length=500)
+    scenario: str = Field(min_length=1, max_length=5000, description="清楚描述本用例覆盖的业务场景")
+    preconditions: list[str] = Field(default_factory=list)
+    steps: list[AiTestCaseStepInput] = Field(min_length=1, max_length=100)
+    expected_result: Optional[str] = Field(default=None, max_length=5000)
+    priority: Literal["P0", "P1", "P2"] = "P2"
+    case_type: Literal["ui", "api"] = "ui"
+    modules: list[str] = Field(default_factory=list)
+    platforms: list[str] = Field(default_factory=list)
+
+    @field_validator("title", "scenario")
+    @classmethod
+    def strip_required_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("不能为空")
+        return value
+
+    @field_validator("expected_result")
+    @classmethod
+    def strip_optional_text(cls, value: Optional[str]) -> Optional[str]:
+        value = value.strip() if value else None
+        return value or None
+
+    @field_validator("preconditions", "modules", "platforms")
+    @classmethod
+    def clean_text_list(cls, values: list[str]) -> list[str]:
+        return list(dict.fromkeys(str(value).strip() for value in values if str(value).strip()))
+
+
+class AiTestCaseImportRequest(BaseModel):
+    project_id: Optional[str] = Field(
+        default=None, description="兼容项：不传时自动使用平台当前默认项目",
+    )
+    requirement_name: str = Field(
+        min_length=1, max_length=500, description="必填：归属需求名称；不要求该需求已导入平台",
+    )
+    requirement_id: Optional[str] = Field(default=None, description="可选兼容项：平台已有需求 UUID")
+    cases: list[AiTestCaseInput] = Field(
+        min_length=1,
+        max_length=500,
+        description="单次最多导入 500 条；更大批次请拆分请求，避免整批事务失败",
+    )
+    deduplicate_by_title: bool = Field(default=True, description="同归属需求名称下标题相同则跳过")
+
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "requirement_name": "订单需求",
+                "deduplicate_by_title": True,
+                "cases": [{
+                    "title": "提交订单：库存充足时创建成功",
+                    "scenario": "登录用户购买有库存的普通商品并提交订单",
+                    "preconditions": ["用户已登录", "商品库存大于购买数量"],
+                    "steps": [
+                        {"action": "进入商品详情页，选择数量 1 并点击立即购买", "expected": "进入订单确认页"},
+                        {"action": "确认收货地址并提交订单", "expected": "订单创建成功并展示订单号"},
+                    ],
+                    "expected_result": "订单状态为待支付，库存扣减 1",
+                    "priority": "P1",
+                    "case_type": "ui",
+                    "modules": ["订单"],
+                    "platforms": ["web"],
+                }],
+            }
+        }
+    }
+
+    @field_validator("requirement_name")
+    @classmethod
+    def strip_requirement_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("归属需求名称不能为空")
+        return value
+
+
+class AiTestCaseImportItem(BaseModel):
+    status: Literal["created", "skipped"]
+    title: str
+    id: Optional[str] = None
+    case_id: Optional[str] = None
+    reason: Optional[str] = None
+
+
+class AiTestCaseImportResponse(BaseModel):
+    status: str = "ok"
+    created: int
+    skipped: int
+    requirement_id: Optional[str] = None
+    requirement_name: Optional[str] = None
+    requirement_title: Optional[str] = None
+    cases: list[AiTestCaseImportItem]
 
 
 class CaseReviewAction(BaseModel):

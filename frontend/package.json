@@ -1,6 +1,6 @@
 {
-  "name": "ai-test-platform",
-  "version": "0.1.0",
+  "name": "trace-ai-test-platform",
+  "version": "0.2.0",
   "private": true,
   "scripts": {
     "dev": "vite",
@@ -10,12 +10,12 @@
   "dependencies": {
     "@ant-design/icons": "^5.3.7",
     "antd": "^5.17.4",
-    "axios": "^1.7.2",
+    "axios": "^1.21.1",
     "dayjs": "^1.11.11",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-markdown": "^10.1.0",
-    "react-router-dom": "^6.23.1",
+    "react-router-dom": "^7.18.7",
     "recharts": "^2.12.7",
     "remark-gfm": "^4.0.1",
     "zustand": "^4.5.2"
@@ -23,8 +23,8 @@
   "devDependencies": {
     "@types/react": "^18.3.3",
     "@types/react-dom": "^18.3.0",
-    "@vitejs/plugin-react": "^4.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
     "typescript": "^5.4.5",
-    "vite": "^5.2.13"
+    "vite": "^8.4.1"
   }
 }

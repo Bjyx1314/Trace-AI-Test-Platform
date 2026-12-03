@@ -47,6 +47,7 @@ from app.routers import (
     page_cache_router,
     auth_router,
     users_router,
+    roles_router,
     system_settings_router,
     frameworks_router,
     worker_router,
@@ -71,7 +72,9 @@ async def lifespan(app: FastAPI):
     try:
         from app.database import AsyncSessionLocal
         from app.services.auth import ensure_default_admin
+        from app.services.menu_permissions import ensure_builtin_roles
         async with AsyncSessionLocal() as db:
+            await ensure_builtin_roles(db)
             await ensure_default_admin(db)
     except Exception:
         pass
@@ -112,9 +115,9 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="AI 自动化测试平台",
-    description="基于Claude Agent的智能测试平台",
-    version="1.0.0",
+    title="TraceAI Test Platform",
+    description="研发协作、质量管理与智能执行平台",
+    version="0.2.0.0",
     lifespan=lifespan,
 )
 
@@ -128,6 +131,7 @@ app.add_middleware(
 
 app.include_router(auth_router)
 app.include_router(users_router)
+app.include_router(roles_router)
 app.include_router(system_settings_router)
 app.include_router(projects_router)
 app.include_router(requirements_router)
@@ -156,4 +160,4 @@ app.include_router(data_registries_router)
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "service": "AI Test Platform"}
+    return {"status": "ok", "service": "TraceAI Test Platform"}

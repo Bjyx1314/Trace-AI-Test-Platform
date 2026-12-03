@@ -54,7 +54,7 @@ services:
       - backend_uploads:/app/uploads
       - backend_login:/app/login_states
       - backend_logintmp:/app/login_tmp
-      - backend_repos:/app/business_repos                # 被测业务仓工作区(持久，跨部署复用；避免每次重部署 full clone)
+      # 业务仓库不再挂载：代码变更分析的代码由 Guardian 提供，平台不持有业务仓库与 git 凭证
       - /opt/test-platform/worker-dist:/app/worker-dist  # tp-worker.exe 放这(持久，供下载)
       - /opt/test-platform/fw-venv:/app/fw-venv          # 框架依赖独立 venv(持久，PC web 登录子进程用)
     depends_on:
@@ -77,4 +77,3 @@ volumes:
   backend_uploads:
   backend_login:
   backend_logintmp:
-  backend_repos:

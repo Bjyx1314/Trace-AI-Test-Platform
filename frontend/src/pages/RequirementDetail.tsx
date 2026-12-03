@@ -114,7 +114,7 @@ function writeStoredActiveExecs(requirementId: string | undefined, items: Active
   }
 }
 
-// ── 需求详情 Tab 栏「方案A·分段胶囊」重设计（沿用 TraceAI 设计语言）──────────────
+// ── 需求详情 Tab 栏「方案A·分段胶囊」重设计（沿用平台设计语言）─────────────────
 const TAB_ICONS: Record<string, JSX.Element> = {
   analysis: (<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.9} strokeLinecap="round" strokeLinejoin="round"><path d="M9 3h6a2 2 0 0 1 2 2h1a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h1" /><rect x="9" y="2" width="6" height="4" rx="1" /><path d="M9 13l2 2 4-4" /></svg>),
   'code-impact': (<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.9} strokeLinecap="round" strokeLinejoin="round"><path d="M8 9l-3 3 3 3M16 9l3 3-3 3M13 7l-2 10" /></svg>),
@@ -239,6 +239,10 @@ export default function RequirementDetail() {
   const [batchConfirming, setBatchConfirming] = useState(false)
   const [reviewSelectedIds, setReviewSelectedIds] = useState<string[]>([])
   const [reviewingBatch, setReviewingBatch] = useState(false)
+  // 待 Review 用例「对比」展开：新用例 id → 相似老用例详情
+  const [compareCases, setCompareCases] = useState<Record<string, any>>({})
+  // 代码变更追加的二轮待确认问题：答复草稿（按问题原文）
+  const [secondRoundDraft, setSecondRoundDraft] = useState<Record<string, string>>({})
   const [batchManualPassing, setBatchManualPassing] = useState(false)
   const [sliceModalOpen, setSliceModalOpen] = useState(false)
   const [sliceLabel, setSliceLabel] = useState('')
@@ -943,6 +947,29 @@ export default function RequirementDetail() {
     }
   }
 
+  const handleSecondRound = async (question: string, status: 'resolved' | 'dismissed' | 'pending') => {
+    try {
+      const r = await requirementsApi.updateSecondRound(id!, { question, status, answer: secondRoundDraft[question] })
+      setReq(r.data)
+      message.success(status === 'pending' ? '已撤回为待确认' : status === 'resolved' ? '已确认' : '已标记无需确认')
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || '操作失败')
+    }
+  }
+
+  const toggleCompare = async (row: any) => {
+    if (compareCases[row.id]) {
+      setCompareCases(({ [row.id]: _, ...rest }) => rest)
+      return
+    }
+    try {
+      const r = await testCasesApi.get(row.similar_case_id)
+      setCompareCases((m) => ({ ...m, [row.id]: r.data }))
+    } catch {
+      message.warning('相似的老用例不存在或已删除')
+    }
+  }
+
   const handleBatchReview = async (action: string) => {
     if (!reviewSelectedIds.length) return
     setReviewingBatch(true)
@@ -950,6 +977,7 @@ export default function RequirementDetail() {
       const r = await testCasesApi.batchReview(reviewSelectedIds, action)
       message.success(action === 'keep'
         ? `已复用 ${r.data.count} 条老用例纳入本次测试`
+        : action === 'accept_new' ? `已采纳 ${r.data.count} 条为新用例`
         : `已更新用例库并纳入本次测试 ${r.data.count} 条`)
       setReviewSelectedIds([])
       loadCases()
@@ -1052,7 +1080,8 @@ export default function RequirementDetail() {
   const caseColumns = [
     { title: '用例ID', dataIndex: 'case_id', key: 'case_id', width: 110 },
     {
-      title: '标题', dataIndex: 'title', key: 'title', ellipsis: true,
+      // 标题必须给宽度：其余列都是定宽，标题不定宽时会被挤到 0 宽、点不到（见 CASE_TABLE_X）
+      title: '标题', dataIndex: 'title', key: 'title', width: 280, ellipsis: true,
       render: (v: string, row: any) => (
         <a className="row-title" onClick={() => openCaseDetail(row)}>{v}</a>
       ),
@@ -1120,7 +1149,7 @@ export default function RequirementDetail() {
       ),
     },
     {
-      title: '操作', key: 'action', width: 270, fixed: 'right' as const, align: 'center' as const,
+      title: '操作', key: 'action', width: 320, fixed: 'right' as const, align: 'center' as const,
       render: (_: any, row: any) => {
         // 测试中：只显示「测试中 · 查看日志 · 取消测试」，隐藏手动测试/删除，把腾出的位置给日志和取消按钮
         if (runningCaseIds.has(row.id)) {
@@ -1177,6 +1206,9 @@ export default function RequirementDetail() {
       },
     },
   ]
+
+  // 表格横向滚动宽度 = 各列宽之和 + 勾选列。写死的数小于列宽和时，antd 会压缩没有定宽的列（以前是标题列被压没）
+  const CASE_TABLE_X = caseColumns.reduce((sum, c: any) => sum + (c.width || 0), 0) + 48
 
   const canCompleteTest = req && ['testing', 'pending_test'].includes(req.status)
 
@@ -1296,6 +1328,64 @@ export default function RequirementDetail() {
             <>
       {/* 历史经验召回（方案 6.2）：并入需求分析 tab；无命中时组件内部自隐藏 */}
       {id && <ExperiencePanel requirementId={id} />}
+
+      {/* 代码影响分析追加的二轮待确认问题（analysis_result.pending_second_round） */}
+      {(() => {
+        const items: any[] = (req?.analysis_result?.pending_second_round || [])
+          .map((q: any) => (typeof q === 'string' ? { question: q, status: 'pending' } : q))
+        if (!items.length) return null
+        const pendingCount = items.filter((q) => (q.status || 'pending') === 'pending').length
+        return (
+          <Card
+            size="small" bordered={false}
+            style={{ ...PANEL_CARD_STYLE, marginBottom: 16, ...(pendingCount ? { border: '1px solid #FFE0A3' } : {}) }}
+            title={
+              <Space>
+                <span style={{ fontWeight: 600 }}>代码变更带来的待确认问题</span>
+                {pendingCount > 0 ? <Tag color="warning">待确认 {pendingCount}</Tag> : <Tag color="success">已全部处理</Tag>}
+              </Space>
+            }
+            extra={<span style={{ color: '#94A3B8', fontSize: 12 }}>代码影响分析发现、需求里没写清的行为，确认后再据此调整用例</span>}
+          >
+            <List
+              size="small" dataSource={items}
+              renderItem={(q: any) => {
+                const st = q.status || 'pending'
+                return (
+                  <List.Item
+                    actions={st === 'pending' ? [
+                      <Button key="ok" size="small" type="primary" onClick={() => handleSecondRound(q.question, 'resolved')}>确认</Button>,
+                      <Button key="no" size="small" onClick={() => handleSecondRound(q.question, 'dismissed')}>无需确认</Button>,
+                    ] : [
+                      <Button key="undo" size="small" type="link" onClick={() => handleSecondRound(q.question, 'pending')}>撤回</Button>,
+                    ]}
+                  >
+                    <div style={{ width: '100%' }}>
+                      <div>
+                        <Tag color={st === 'pending' ? 'warning' : st === 'resolved' ? 'success' : 'default'}>
+                          {st === 'pending' ? '待确认' : st === 'resolved' ? '已确认' : '无需确认'}
+                        </Tag>
+                        {q.question}
+                      </div>
+                      {st === 'pending' ? (
+                        <Input.TextArea
+                          autoSize={{ minRows: 1, maxRows: 4 }} placeholder="填写确认结论（可选）" style={{ marginTop: 6 }}
+                          value={secondRoundDraft[q.question] ?? ''}
+                          onChange={(e) => setSecondRoundDraft((d) => ({ ...d, [q.question]: e.target.value }))}
+                        />
+                      ) : (q.answer || q.handled_by) && (
+                        <div style={{ color: '#64748B', fontSize: 12, marginTop: 4 }}>
+                          {q.answer && <>结论：{q.answer}</>}{q.handled_by && <span style={{ color: '#94A3B8' }}>　— {q.handled_by}</span>}
+                        </div>
+                      )}
+                    </div>
+                  </List.Item>
+                )
+              }}
+            />
+          </Card>
+        )
+      })()}
 
       {/* 需求分析 */}
       <Card
@@ -1610,14 +1700,24 @@ export default function RequirementDetail() {
                 size="small"
                 style={{ marginBottom: 16, border: '1px solid #faad14', background: '#fffbe6' }}
                 title={
-                  <Space>
-                    <Tag color="warning">待确认</Tag>
-                    <Typography.Text>以下生成的用例与用例库已有用例相似：「纳入本次测试」直接复用老用例，「更新用例库」用新内容更新老用例，二者都会把老用例纳入本需求测试范围并丢弃新草稿</Typography.Text>
+                  <Space direction="vertical" size={0}>
+                    <Space>
+                      <Tag color="warning">待 Review</Tag>
+                      <Typography.Text>以下用例需要确认后才进入本需求用例列表（展开行可查看步骤并与相似老用例对比）</Typography.Text>
+                    </Space>
+                    <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>
+                      有相似老用例的：「纳入本次测试」复用老用例、「更新用例库」用新内容更新老用例（二者都丢弃新草稿），「保留为新用例」两条都留；
+                      代码变更生成、没有相似老用例的：「采纳」转为正式用例，「丢弃」删除
+                    </Typography.Text>
                   </Space>
                 }
                 extra={
                   reviewSelectedIds.length > 0 && (
                     <Space>
+                      <Button
+                        size="small" loading={reviewingBatch}
+                        onClick={() => handleBatchReview('accept_new')}
+                      >批量采纳为新用例（{reviewSelectedIds.length}）</Button>
                       <Button
                         size="small" loading={reviewingBatch}
                         onClick={() => handleBatchReview('keep')}
@@ -1639,18 +1739,60 @@ export default function RequirementDetail() {
                     selectedRowKeys: reviewSelectedIds,
                     onChange: (keys) => setReviewSelectedIds(keys as string[]),
                   }}
+                  expandable={{
+                    expandedRowRender: (row: any) => {
+                      const old = compareCases[row.id]
+                      const stepsOf = (c: any) => (
+                        <div style={{ fontSize: 12 }}>
+                          {(c.preconditions || []).length > 0 && <div style={{ color: '#64748B' }}>前置：{c.preconditions.join('；')}</div>}
+                          {(c.steps || []).map((s: any, i: number) => (
+                            <div key={i}>{s.seq ?? i + 1}. {s.action}{s.expected && <span style={{ color: '#128A43' }}> → {s.expected}</span>}</div>
+                          ))}
+                          {c.expected_result && <div style={{ color: '#64748B' }}>预期：{c.expected_result}</div>}
+                        </div>
+                      )
+                      return (
+                        <Row gutter={16}>
+                          <Col span={old ? 12 : 24}>
+                            <div style={{ fontWeight: 600, marginBottom: 4 }}>新生成：{row.title}</div>
+                            {row.reason && <div style={{ color: '#94A3B8', fontSize: 12, marginBottom: 4 }}>{row.reason}</div>}
+                            {stepsOf(row)}
+                          </Col>
+                          {old && (
+                            <Col span={12} style={{ borderLeft: '1px solid #F0F0F0' }}>
+                              <div style={{ fontWeight: 600, marginBottom: 4 }}>相似老用例：{old.case_id} {old.title}</div>
+                              {stepsOf(old)}
+                            </Col>
+                          )}
+                        </Row>
+                      )
+                    },
+                  }}
                   columns={[
-                    { title: '新生成用例', dataIndex: 'title', key: 'title', ellipsis: true },
+                    {
+                      title: '新生成用例', dataIndex: 'title', key: 'title', ellipsis: true,
+                      render: (v: string, row: any) => (
+                        <span>
+                          {(row.sources || []).includes('code_impact') && <Tag color="purple">代码变更</Tag>}
+                          {v}
+                        </span>
+                      ),
+                    },
                     {
                       title: '相似已有用例', key: 'similar', width: 280,
                       render: (_: any, row: any) => row.similar_case_case_id ? (
-                        <Typography.Text type="secondary">{row.similar_case_case_id} · {row.similar_case_title}</Typography.Text>
+                        <Space size={4}>
+                          <Typography.Text type="secondary">{row.similar_case_case_id} · {row.similar_case_title}</Typography.Text>
+                          <Button size="small" type="link" onClick={() => toggleCompare(row)}>
+                            {compareCases[row.id] ? '收起对比' : '对比'}
+                          </Button>
+                        </Space>
                       ) : '-',
                     },
                     {
-                      title: '操作', key: 'action', width: 200,
-                      render: (_: any, row: any) => (
-                        <Space>
+                      title: '操作', key: 'action', width: 300,
+                      render: (_: any, row: any) => row.similar_case_id ? (
+                        <Space size={4} wrap>
                           <Button size="small" type="primary" onClick={async () => {
                             await testCasesApi.review(row.id, 'keep')
                             message.success('已复用老用例纳入本次测试')
@@ -1661,6 +1803,25 @@ export default function RequirementDetail() {
                             message.success('已更新用例库并纳入本次测试')
                             loadCases()
                           }}>更新用例库</Button>
+                          <Button size="small" onClick={async () => {
+                            await testCasesApi.review(row.id, 'accept_new')
+                            message.success('已保留为新用例')
+                            loadCases()
+                          }}>保留为新用例</Button>
+                        </Space>
+                      ) : (
+                        <Space size={4}>
+                          <Button size="small" type="primary" onClick={async () => {
+                            await testCasesApi.review(row.id, 'accept_new')
+                            message.success('已采纳')
+                            loadCases()
+                          }}>采纳</Button>
+                          <Button size="small" danger onClick={async () => {
+                            if (!(await confirmDialog({ title: '丢弃用例', desc: `确认丢弃「${row.title}」？用例进入回收站。`, ok: '丢弃', danger: true }))) return
+                            await testCasesApi.delete(row.id)
+                            message.success('已丢弃')
+                            loadCases()
+                          }}>丢弃</Button>
                         </Space>
                       ),
                     },
@@ -1717,7 +1878,7 @@ export default function RequirementDetail() {
                         dataSource={groups[m]}
                         columns={caseColumns}
                         rowSelection={{ selectedRowKeys, onChange: (ks) => setSelectedRowKeys(ks as string[]) }}
-                        scroll={{ x: 1200 }}
+                        scroll={{ x: CASE_TABLE_X }}
                         pagination={false}
                       />
                     ),
@@ -1733,7 +1894,7 @@ export default function RequirementDetail() {
                   dataSource={visibleCases}
                   columns={caseColumns}
                   rowSelection={{ selectedRowKeys, onChange: (keys) => setSelectedRowKeys(keys as string[]) }}
-                  scroll={{ x: 1200 }}
+                  scroll={{ x: CASE_TABLE_X }}
                   pagination={{ defaultPageSize: 10, showSizeChanger: true, pageSizeOptions: [10, 20, 50, 100], showTotal: (total) => `共 ${total} 条` }}
                 />
               )

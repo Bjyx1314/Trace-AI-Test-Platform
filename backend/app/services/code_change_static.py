@@ -49,6 +49,12 @@ class ChangedFile:
     layer: str = "other"
     risk_score: int = 0
     diff: str = ""             # 本文件的 unified diff 片段（截断前的原文）
+    repo: str | None = None    # 所属 Guardian 仓库（多仓库分析）；None = 单仓库老路径
+    src_path: str | None = None  # 仓库内原始路径（多仓库时 path 带「仓库:」前缀，查 Guardian 图谱用这个）
+
+    @property
+    def repo_path(self) -> str:
+        return self.src_path or self.path
 
     def to_summary(self) -> dict:
         return {
@@ -67,6 +73,7 @@ class StaticSummary:
     bounded_diff: str = ""
     truncated_files: list[str] = field(default_factory=list)  # 因限流未送 LLM 的文件
     total_files: int = 0
+    ranges: list[str] = field(default_factory=list)  # 多仓库：每个仓库的比对范围（「仓库: base…head」）
 
     def summary_dict(self) -> dict:
         by_layer: dict[str, int] = {}
@@ -182,6 +189,64 @@ def _finalize(files: list[ChangedFile], *, base=None, head=None, head_sha=None) 
 def extract_from_diff(diff_text: str) -> StaticSummary:
     """paste_diff：直接解析粘贴的 unified diff。"""
     return _finalize(parse_unified_diff(diff_text or ""))
+
+
+def extract_from_change_set(cs: dict) -> StaticSummary:
+    """repo_branch：解析 Guardian 给的变更集（平台不持有代码，见 guardian_client.change_set）。
+
+    diff 里有的文件按 diff 解析；Guardian 的 files 清单是全量权威口径——diff 超上限被
+    Guardian 按文件截掉的文件，补成「无 diff」条目并登记进 truncated_files，
+    由 runner 提示 LLM「据文件名判断、标注证据不足」，不让它们凭空消失。
+    """
+    files = parse_unified_diff(cs.get("diff") or "")
+    seen = {f.path for f in files}
+    for item in cs.get("files") or []:
+        path = item.get("path") or ""
+        if not path or path in seen:
+            continue
+        layer, risk = classify(path)
+        files.append(ChangedFile(path=path, status=(item.get("status") or "M")[:1],
+                                 additions=item.get("additions") or 0,
+                                 deletions=item.get("deletions") or 0,
+                                 layer=layer, risk_score=risk))
+        seen.add(path)
+    summary = _finalize(files, base=cs.get("base"), head=cs.get("headSha"), head_sha=cs.get("headSha"))
+    # 没有 diff 片段的文件一定没送进 LLM（_build_bounded 会挑进去，但片段为空）：统一算截断
+    no_diff = [f.path for f in files if not f.diff and f.path not in summary.truncated_files]
+    summary.truncated_files.extend(no_diff)
+    return summary
+
+
+def extract_from_change_sets(change_sets: list[tuple[str, dict]]) -> StaticSummary:
+    """多仓库：把每个仓库的变更集合并成一份摘要，一次送 LLM 分析。
+
+    每个文件标上所属仓库（repo）。多于一个仓库时，路径加「仓库:」前缀、diff 片段前加一行仓库注释，
+    让 LLM 的证据能指到具体仓库、不同仓库的同名文件不混淆；src_path 保留原始路径，查图谱用。
+    截断（文件数 / diff 字节上限）按风险分跨仓库统一排序，高风险文件优先送入。
+    """
+    multi = len(change_sets) > 1
+    files: list[ChangedFile] = []
+    ranges: list[str] = []
+    for repo, cs in change_sets:
+        ranges.append(f"{repo}: {cs.get('base') or 'master'}…{(cs.get('headSha') or '')[:12]}")
+        part = extract_from_change_set(cs)
+        for f in part.changed_files:
+            f.repo = repo
+            if multi:
+                f.src_path = f.path
+                f.path = f"{repo}:{f.path}"
+                if f.diff:
+                    f.diff = f"# 仓库：{repo}\n{f.diff}"
+            files.append(f)
+    summary = _finalize(files)
+    summary.ranges = ranges
+    if len(change_sets) == 1:
+        cs = change_sets[0][1]
+        summary.base, summary.head = cs.get("base"), cs.get("headSha")
+        summary.head_sha = cs.get("headSha")
+    no_diff = [f.path for f in files if not f.diff and f.path not in summary.truncated_files]
+    summary.truncated_files.extend(no_diff)
+    return summary
 
 
 def extract_from_git(workspace: Path, base: str, head: str | None) -> StaticSummary:

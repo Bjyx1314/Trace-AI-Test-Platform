@@ -10,6 +10,7 @@ from .defects import router as defects_router
 from .page_cache import router as page_cache_router
 from .auth import router as auth_router
 from .users import router as users_router
+from .roles import router as roles_router
 from .system_settings import router as system_settings_router
 from .frameworks import router as frameworks_router
 from .worker import router as worker_router

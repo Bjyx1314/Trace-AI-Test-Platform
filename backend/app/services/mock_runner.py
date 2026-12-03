@@ -11,6 +11,7 @@ from app.agents.script_generator import determine_script_type
 from app.services.page_cache_service import normalize_url, compute_region_hashes
 from app.services.automation_switch import is_generation_enabled
 from app.services.defect_review import create_defect_for_failure, resolve_open_defects_for_case
+from app.services import regression_flags
 
 script_gen = ScriptGeneratorAgent()
 
@@ -130,6 +131,7 @@ class MockExecutionRunner:
                 tc.last_status = status
                 if status == "passed":
                     tc.in_library = True  # 执行通过：纳入用例库(单向，永久保留)
+                    regression_flags.on_passed(tc)
 
                 # 失败 → 生成待复核缺陷；通过 → 自动复核既有缺陷为已解决
                 await db.flush()

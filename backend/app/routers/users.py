@@ -5,7 +5,7 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.database import get_db
-from app.models import PlatformUser
+from app.models import PlatformRole, PlatformUser
 from app.dependencies import require_admin
 from app.services.password import hash_password
 
@@ -38,7 +38,7 @@ def _mask(key: str | None) -> str | None:
     return (k[:6] + "..." + k[-4:]) if len(k) > 12 else "***"
 
 
-def _user_dict(u: PlatformUser) -> dict:
+def _user_dict(u: PlatformUser, role_names: dict[str, str] | None = None) -> dict:
     return {
         "id": u.id,
         "external_task_user_id": u.external_task_user_id,
@@ -46,6 +46,7 @@ def _user_dict(u: PlatformUser) -> dict:
         "name": u.name,
         "email": u.email,
         "role": u.role,
+        "role_name": (role_names or {}).get(u.role, u.role),
         "is_active": u.is_active,
         "auth_source": u.auth_source,
         "has_ai_key": bool((u.ai_api_key or "").strip()),
@@ -58,7 +59,15 @@ def _user_dict(u: PlatformUser) -> dict:
 async def list_users(db: AsyncSession = Depends(get_db), _: dict = Depends(require_admin)):
     """列出所有平台用户（管理员专用）。"""
     result = await db.execute(select(PlatformUser).order_by(PlatformUser.created_at))
-    return [_user_dict(u) for u in result.scalars().all()]
+    role_names = dict((await db.execute(select(PlatformRole.key, PlatformRole.name))).all())
+    return [_user_dict(u, role_names) for u in result.scalars().all()]
+
+
+async def _require_role(db: AsyncSession, role_key: str) -> PlatformRole:
+    role = (await db.execute(select(PlatformRole).where(PlatformRole.key == role_key))).scalar_one_or_none()
+    if not role:
+        raise HTTPException(400, "所选角色不存在")
+    return role
 
 
 @router.post("", status_code=201)
@@ -73,8 +82,7 @@ async def create_user(
         raise HTTPException(400, "账号不能为空")
     if len(body.password) < 6:
         raise HTTPException(400, "密码长度至少 6 位")
-    if body.role not in ("admin", "user"):
-        raise HTTPException(400, "角色只能是 admin 或 user")
+    role = await _require_role(db, body.role)
     exists = (await db.execute(
         select(PlatformUser).where(PlatformUser.username == username)
     )).scalar_one_or_none()
@@ -93,7 +101,7 @@ async def create_user(
     db.add(user)
     await db.commit()
     await db.refresh(user)
-    return _user_dict(user)
+    return _user_dict(user, {role.key: role.name})
 
 
 @router.patch("/{user_id}/active")
@@ -141,8 +149,7 @@ async def update_user_role(
     current_admin: dict = Depends(require_admin),
 ):
     """修改用户角色（管理员专用）。"""
-    if body.role not in ("admin", "user"):
-        raise HTTPException(400, "角色只能是 admin 或 user")
+    role = await _require_role(db, body.role)
 
     user = await db.get(PlatformUser, user_id)
     if not user:
@@ -155,4 +162,4 @@ async def update_user_role(
     user.role = body.role
     await db.commit()
     await db.refresh(user)
-    return {"id": user.id, "name": user.name, "role": user.role}
+    return {"id": user.id, "name": user.name, "role": user.role, "role_name": role.name}

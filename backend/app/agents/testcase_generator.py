@@ -42,7 +42,7 @@ SYSTEM = """你是一名专业测试工程师。请【综合需求文档原文 �
 - **字段"正常展示"清单不用你写，但展示逻辑不能漏**：需求里「列表/卡片/详情/使用记录/表格列」这类字段展示清单的**正常展示校验**（每个字段展示对不对、样式/位置/格式/排序），由平台的确定性模板统一补齐，你**不要**再逐字段写这类用例，避免重复。你要专注：**流程/行为/状态流转、输入表单的校验与边界(空值/超长/多值/必填)、以及产品特有的展示逻辑**。凡展示值由【条件、拼接、派生计算、状态/枚举映射、角色/状态显隐、空值兜底】决定，都属于业务规则，必须覆盖；例如"质保过期是否标红""某字段对某角色隐藏""数据为空时的缺省展示""原因由结构化原因+补充说明拼装"。纯"字段展示正确"不要写。
 - **【列表的搜索/筛选/排序/分页 必须由你生成用例——它们是"行为"不是"字段展示"】**：确定性模板只补"字段展示正确"，【不覆盖】列表上的交互行为。原文写了列表支持【搜索框/筛选项/排序/分页】的，你【必须】各自生成用例，别因为"字段展示不用写"就把搜索筛选也跳过：
   · 搜索：原文"支持按单号/服务工程师搜索"→ 生成"输入单号关键词→列表只剩匹配项""按服务工程师搜索命中对应任务""清空搜索→恢复全部"等用例；
-  · 筛选：原文"任务状态/盘点类型/服务网点多选筛选""盘点单号模糊搜索"→ 各筛选项生成用例(单选生效、多选组合、清空复位)；
+  · 筛选：原文"任务状态/任务类型/区域多选筛选""任务编号模糊搜索"→ 各筛选项生成用例(单选生效、多选组合、清空复位)；
   · 排序/分页：原文写了"按X倒序""分页"→ 各生成一条。
   这些是需求范围内、可执行的交互，漏掉就是漏测。
 
@@ -300,6 +300,30 @@ async def gen_check_points(title: str, steps: list[dict]) -> list[list[str]]:
     return result
 
 
+_IMPACT_RULES = """【本次是「代码变更影响」生成 —— 没有需求原文，以下规则优先于系统提示里「覆盖需求原文/问题点」的要求】
+- 只依据下面的变更影响清单生成用例：「变化点」是本次直接改动的功能，「回归场景」是没有直接改、但执行时会走到改动代码的场景，「补充验证点」是影响分析给的额外建议。清单以外的功能不生成。
+- 变化点：预期一律按【变化后】的行为写，具体到字段/取值/文案/状态，变化前的旧行为不再作为预期；删除类只验证入口/功能/字段已不存在。每个变化点至少一条正常路径用例，「风险点」要有用例覆盖，按需补边界/异常用例。
+- 回归场景：验证该场景在本次改动后仍然可用，每个场景至少一条用例；预期写这个操作完成后看得到的具体结果（给了「应保持结果」就按它写），不要把变化点的新行为写进回归用例。
+- 场景给了「前端页面入口」：用例的端取该页面所在端，第一步写从哪个页面进入——按文件路径推断页面中文名，括号里原样保留仓库和文件路径（如「进场详情页（scm_pc_deliver src/views/.../EnterDetail.vue）」）；后续步骤写在这个页面上的操作，预期写页面上看得到的结果，不要写成直接调接口。清单没给按钮/字段文案时，按操作意图写（如「对该订单执行取消」），不要编按钮名。没给页面入口的场景（定时任务、消息消费、回调）按触发方式写。
+- **标题贴近功能描述**：标题以清单里该场景的功能描述（变化点名称 / 回归场景名称 / 补充验证点名称）为主干，沿用其中的功能名和业务操作词，写成「功能：做了什么操作 → 看到什么结果」；一个场景拆成多条用例时，每条标题写清本条做的是场景里的哪个操作。「应保持结果」「受波及原因」「依赖链」里的实现层面说法（租户路由、上下文、组织归属、隔离、透传、回调等）只写进预期和锚点，不写进标题；标题、预期里不得出现类名、方法名、接口路径、文件路径（步骤里只有第一步页面入口的括号保留仓库和文件路径）。
+  例（回归场景「在设备巡检功能中查询巡检历史、创建巡检任务、清理巡检任务并执行设备修复」）：
+  好：「任务管理：创建任务后删除该任务，任务从列表消失」「任务管理：查询历史只显示当前组织的记录」
+  差：「历史任务清理修复保持上下文隔离」（用实现说法概括，看不出做什么操作）
+- 不得编造清单里没有的具体数值、文案或规则；清单写了「diff 未体现具体值」的地方，只断言能确定的部分。
+- **禁止两头都能通过的预期**：不得写「展示数据或明确的错误/加载状态」「显示结果或无结果提示」「符合产品定义/预期」「以实际为准」这类无论功能对错都能判通过的预期或锚点。每条预期、每个锚点只能对应一种正确结果。
+- **禁止空泛预期**：不得写「功能正常」「与改动前一致」「按当前实现」「是否存在」这类无法核对的话；确定不了具体结果的点不生成断言用例。
+- sources 填 ["code_impact"]；reason 写明对应清单里哪一项（如「CF-2 筛选条件新增区域」「AS-1 回归：资源列表按类型筛选」）；source_issue_point 留空。
+- 原子化、单端、步骤写入口路径、check_points 具体可核对等其它规则照常遵守。"""
+
+
+def _build_impact_prompt(change_focus: str, modules_text: str, platforms_text: str) -> str:
+    return (
+        f"{_IMPACT_RULES}\n\n变更影响清单：\n{change_focus}\n\n"
+        f"可选模块枚举:\n{modules_text}\n\n"
+        f"可选端枚举:\n{platforms_text}"
+    )
+
+
 def _build_generate_prompt(
     requirement_title: str, requirement_content: str, analysis_confirmation: str | None,
     issue_points: list[dict], modules_text: str, platforms_text: str,
@@ -346,6 +370,99 @@ class TestCaseGeneratorAgent(BaseAgent):
             max_tokens=8192, mock_result=_mock_cases(issue_points, module_keys, platform_keys),
         )
         return _apply_covered_item_normalization(result.get("cases", []))
+
+    async def generate_from_impact(
+        self, change_focus: str, modules: list[dict], platforms: list[dict],
+    ) -> list[dict]:
+        """代码变更影响生成：只依据变更影响清单（变化点/回归场景/补充验证点）出用例，不看需求原文。"""
+        module_keys = [m["key"] for m in modules]
+        platform_keys = [p["key"] for p in platforms]
+        if self.use_mock:
+            return _apply_covered_item_normalization(_mock_cases([], module_keys, platform_keys)["cases"])
+        modules_text = "\n".join(f"- {m['key']}: {m['label']}" for m in modules)
+        platforms_text = "\n".join(f"- {p['key']}: {p['label']}" for p in platforms)
+        result = await self.call_claude_tool_multimodal(
+            SYSTEM, _build_impact_prompt(change_focus, modules_text, platforms_text), [],
+            "submit_test_cases", _build_tool_schema(module_keys, platform_keys),
+            max_tokens=8192, mock_result=_mock_cases([], module_keys, platform_keys),
+        )
+        return _apply_covered_item_normalization(result.get("cases", []))
+
+    async def repair_vague_cases(
+        self,
+        requirement_title: str,
+        requirement_content: str,
+        items: list[dict],
+        modules: list[dict],
+        platforms: list[dict],
+        from_impact: bool = False,
+    ) -> list[dict | None]:
+        """改写预期不可判定的用例。items=[{case, issues}]，返回与 items 对齐的 [改写后用例 | None(丢弃)]。
+
+        依据需求原文把「或」式两头通过的预期改成唯一确定结论；需求没写清、只能按当前实现断言的 → 丢弃。
+        from_impact：依据是代码变更影响清单（变化后行为/应保持结果），清单给了结果就按清单改写，不做待确认丢弃。
+        """
+        if not items:
+            return []
+        if self.use_mock:
+            return [it["case"] for it in items]
+        case_item = _build_tool_schema([m["key"] for m in modules], [p["key"] for p in platforms]
+                                       )["properties"]["cases"]["items"]
+        schema = {
+            "type": "object",
+            "properties": {"results": {"type": "array", "items": {
+                "type": "object",
+                "properties": {
+                    "index": {"type": "integer"},
+                    "drop": {"type": "boolean", "description": "true=需求未定义该行为，只能按当前实现断言，丢弃"},
+                    "reason": {"type": "string"},
+                    "case": case_item,
+                },
+                "required": ["index", "drop"],
+            }}},
+            "required": ["results"],
+        }
+        listing = "\n\n".join(
+            f"[{i}] 问题片段：{json.dumps(it['issues'], ensure_ascii=False)}\n用例：{json.dumps(it['case'], ensure_ascii=False)}"
+            for i, it in enumerate(items)
+        )
+        if from_impact:
+            rule = (
+                "- 依据是上面的变更影响清单：变化点的「变化后」、回归场景的「应保持结果」、风险点都是确定的规则。"
+                "清单写了该行为的结果 → 必须改写成唯一确定结论（取值、状态、数据归属、提示），删掉兜底分支；"
+                "步骤、入口路径、端、标题主旨保持不变；不得以「需求未定义」为由丢弃；\n"
+                "- 只有清单完全没提到该行为、确实写不出确定结果的才 drop=true，reason 写明清单缺什么。\n"
+            )
+        else:
+            rule = (
+                "- 需求原文写明了该行为的规则 → 改写预期与锚点，写成需求规定的唯一确定结论（取值、范围、文案、状态），"
+                "删掉「或显示错误/无结果/加载状态」这类兜底分支；步骤、入口路径、端、标题主旨保持不变；\n"
+                "- 需求没写清、只能写成「按当前实现」或「是否存在」的 → drop=true，reason 写明缺的是哪条需求规则。\n"
+            )
+        prompt = (
+            f"{'依据' if from_impact else '需求'}: {requirement_title}\n\n"
+            f"{'变更影响清单' if from_impact else '需求文档内容'}:\n{requirement_content}\n\n"
+            "下面这些测试用例的预期/锚点不可判定（功能对错都能判通过，或把当前代码行为当成了预期）。逐条处理：\n"
+            + rule + "index 对应方括号里的编号，每条都要返回。\n\n" + listing
+        )
+        sys_prompt = "你是测试专家，负责把不可判定的测试预期改成依据需求的确定结论，无法依据需求确定的用例予以剔除。"
+        result = await self.call_claude_tool_multimodal(
+            sys_prompt, prompt, [], "submit_repaired_cases", schema,
+            max_tokens=8192, mock_result={"results": [{"index": i, "drop": False, "case": it["case"]}
+                                                      for i, it in enumerate(items)]},
+        )
+        by_index = {r.get("index"): r for r in (result.get("results") or []) if isinstance(r, dict)}
+        out: list[dict | None] = []
+        for i, it in enumerate(items):
+            r = by_index.get(i)
+            if r is None:
+                out.append(it["case"])      # 模型漏返回：保留原样，交给合并时的二次检查兜底
+            elif r.get("drop") or not isinstance(r.get("case"), dict):
+                out.append(None)
+            else:
+                out.append(r["case"])
+        _apply_covered_item_normalization([c for c in out if c is not None])  # 原地归一化覆盖项/case_type
+        return out
 
     async def backfill_covered_items(
         self, title: str, steps: list | None, expected_result: str | None,

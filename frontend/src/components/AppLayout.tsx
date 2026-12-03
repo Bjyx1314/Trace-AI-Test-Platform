@@ -7,64 +7,16 @@ import { useAuthStore } from '../store/authStore'
 import { useUiStore } from '../store/uiStore'
 import { projectsApi, usersApi } from '../api'
 import { TECH_GRADIENT } from '../styles/theme'
+import { NAV_GROUPS, TITLE_MAP, type NavItem } from '../config/navigation'
 
 const SIDER_WIDTH = 236
 const SIDER_WIDTH_COLLAPSED = 66
-
-type NavItem = { key: string; icon: string; label: string; adminOnly?: boolean; match?: (p: string) => boolean }
-type NavGroup = { label: string; items: NavItem[] }
-
-const NAV_GROUPS: NavGroup[] = [
-  { label: '概览', items: [
-    { key: '/', icon: 'space_dashboard', label: '质量看板', match: (p) => p === '/' },
-  ]},
-  { label: '测试管理', items: [
-    { key: '/requirements', icon: 'assignment', label: '需求列表', match: (p) => p.startsWith('/requirements') },
-    { key: '/testcases', icon: 'list_alt', label: '用例库', match: (p) => p.startsWith('/testcases') },
-    { key: '/executions', icon: 'history', label: '执行历史' },
-    { key: '/defects', icon: 'bug_report', label: '缺陷复核' },
-  ]},
-  { label: 'AI 执行', items: [
-    { key: '/code-graph', icon: 'account_tree', label: '代码事实图谱' },
-    { key: '/page-cache', icon: 'schema', label: '页面结构缓存' },
-    { key: '/data-orchestration', icon: 'database', label: '数据编排', adminOnly: true },
-  ]},
-  { label: '系统', items: [
-    { key: '/project-settings', icon: 'settings', label: '项目设置' },
-    { key: '/quality-rules', icon: 'rule', label: '质量规则', adminOnly: true },
-    { key: '/frameworks', icon: 'deployed_code', label: '框架仓库', adminOnly: true },
-    { key: '/enums', icon: 'label', label: '枚举管理', adminOnly: true },
-    { key: '/app-login-recipes', icon: 'passkey', label: 'App 登录配方', adminOnly: true },
-    { key: '/users', icon: 'group', label: '用户管理', adminOnly: true },
-    { key: '/system-settings', icon: 'tune', label: '系统设置', adminOnly: true },
-  ]},
-]
-
-const TITLE_MAP: { test: (p: string) => boolean; title: string }[] = [
-  { test: (p) => p === '/', title: '质量看板' },
-  { test: (p) => p.startsWith('/requirements/'), title: '需求详情' },
-  { test: (p) => p.startsWith('/requirements'), title: '需求列表' },
-  { test: (p) => p.startsWith('/testcases/list'), title: '用例列表' },
-  { test: (p) => p.startsWith('/testcases'), title: '用例库' },
-  { test: (p) => p.startsWith('/code-graph'), title: '代码事实图谱' },
-  { test: (p) => p.startsWith('/executions'), title: '执行历史' },
-  { test: (p) => p.startsWith('/defects'), title: '缺陷复核' },
-  { test: (p) => p.startsWith('/page-cache'), title: '页面结构缓存' },
-  { test: (p) => p.startsWith('/project-settings'), title: '项目设置' },
-  { test: (p) => p.startsWith('/quality-rules'), title: '质量规则' },
-  { test: (p) => p.startsWith('/data-orchestration'), title: '数据编排' },
-  { test: (p) => p.startsWith('/frameworks'), title: '框架仓库' },
-  { test: (p) => p.startsWith('/enums'), title: '枚举管理' },
-  { test: (p) => p.startsWith('/app-login-recipes'), title: 'App 登录配方' },
-  { test: (p) => p.startsWith('/users'), title: '用户管理' },
-  { test: (p) => p.startsWith('/system-settings'), title: '系统设置' },
-]
 
 export default function AppLayout({ children }: { children: ReactNode }) {
   const navigate = useNavigate()
   const location = useLocation()
   const { currentProject, projects, setCurrentProject, setProjects } = useProjectStore()
-  const { user, isAdmin, logout } = useAuthStore()
+  const { user, isAdmin, menuKeys, logout } = useAuthStore()
   const { sidebarCollapsed, toggleSidebar } = useUiStore()
   const path = location.pathname
 
@@ -92,7 +44,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
 
   const displayName = user?.name || user?.email || '访客'
   const avatarChar = displayName.slice(0, 1).toUpperCase()
-  const topTitle = TITLE_MAP.find((t) => t.test(path))?.title || 'Trace AI'
+  const topTitle = TITLE_MAP.find((t) => t.test(path))?.title || 'TraceAI Test Platform'
 
   const isActive = (it: NavItem) => (it.match ? it.match(path) : path === it.key || path.startsWith(it.key + '/'))
 
@@ -119,7 +71,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
           {!sidebarCollapsed && (
             <div style={{ lineHeight: 1.1 }}>
               <div style={{ fontSize: 15, fontWeight: 700, letterSpacing: '.3px', color: '#0F172A' }}>
-                Trace<span style={{ color: '#D97757', fontSize: 11, fontWeight: 500, marginLeft: 3, verticalAlign: 2 }}>AI</span>
+                Trace<span style={{ color: '#D97757' }}>AI</span>
               </div>
               <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 10, color: '#94A3B8', marginTop: 3, letterSpacing: '.8px' }}>TEST PLATFORM</div>
             </div>
@@ -129,7 +81,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
         {/* nav */}
         <nav style={{ flex: 1, overflowY: 'auto', padding: '6px 0 14px' }}>
           {NAV_GROUPS.map((g) => {
-            const items = g.items.filter((it) => !it.adminOnly || isAdmin)
+            const items = g.items.filter((it) => isAdmin || menuKeys.includes(it.key))
             if (!items.length) return null
             return (
               <div key={g.label}>
@@ -172,7 +124,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
               <>
                 <div style={{ flex: 1, lineHeight: 1.2, minWidth: 0 }}>
                   <div style={{ fontSize: 13, fontWeight: 600, color: '#1E293B', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{displayName}</div>
-                  <div style={{ fontSize: 11, color: '#94A3B8', marginTop: 2 }}>{isAdmin ? '管理员' : '普通用户'}</div>
+                  <div style={{ fontSize: 11, color: '#94A3B8', marginTop: 2 }}>{user?.role_name || (isAdmin ? '管理员' : '普通用户')}</div>
                 </div>
                 <span className="ms" title="退出登录" onClick={handleLogout}
                   style={{ fontSize: 18, color: '#CBD5E1', cursor: 'pointer' }}>logout</span>

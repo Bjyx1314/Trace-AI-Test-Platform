@@ -11,7 +11,7 @@ description: >-
 
 # Code Fact Graph Scan
 
-Extract the **code-fact relationship model** of a repository so a test platform
+Extract the **code-fact relationship model** of a repository so TraceAI
 can answer "changing this file affects which pages / apis / services / cases".
 
 This is fact extraction, NOT business modeling. Only emit what you can evidence

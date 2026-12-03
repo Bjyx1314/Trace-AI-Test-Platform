@@ -10,12 +10,15 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.dependencies import require_admin
+from app.dependencies import get_current_user, require_admin
 from app.models import FrameworkRepo, TestCase
 from app.services.frameworks import indexer
 from app.services.frameworks import repos as repo_svc
 
-router = APIRouter(prefix="/api/frameworks", tags=["frameworks"])
+router = APIRouter(
+    prefix="/api/frameworks", tags=["frameworks"],
+    dependencies=[Depends(get_current_user)],
+)
 
 
 # ── Schemas ────────────────────────────────────────────────────────────────

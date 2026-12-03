@@ -59,10 +59,16 @@ async def quality_loop_metrics(project_id: str | None = None, db: AsyncSession =
             if ci.get("coverage_status") == "covered":
                 covered_ci += 1
 
-    # 4. 用例复用率：ChangeImpactRecord.reuse 汇总 (reusable+need_adjust)/(全部)
+    # 4. 用例复用率：场景匹配 case_match 里命中存量用例的场景 / 全部场景；老记录读 reuse (reusable+need_adjust)/(全部)
     reuse_reusable = reuse_total = 0
     recs = (await db.execute(select(ChangeImpactRecord.impact_json).where(ChangeImpactRecord.impact_json.isnot(None)))).scalars().all()
     for j in recs:
+        cm = (j or {}).get("case_match") or {}
+        if cm.get("status") == "done":
+            scs = cm.get("scenarios") or []
+            reuse_reusable += sum(1 for s in scs if s.get("hits"))
+            reuse_total += len(scs)
+            continue
         reuse = (j or {}).get("reuse") or {}
         r = len(reuse.get("reusable") or []) + len(reuse.get("need_adjust") or [])
         n = r + len(reuse.get("need_new") or [])

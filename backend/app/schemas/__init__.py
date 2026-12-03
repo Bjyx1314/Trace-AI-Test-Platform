@@ -4,6 +4,7 @@ from .schemas import (
     RequirementCreate, RequirementOut, RequirementUpdate, FeishuLinkSyncRequest,
     SliceCreate, SliceUpdate, SliceOut,
     TestStep, CoveredItem, TestCaseCreate, TestCaseOut, CaseReviewAction, BatchCaseReviewAction,
+    AiTestCaseStepInput, AiTestCaseInput, AiTestCaseImportRequest, AiTestCaseImportResponse,
     BatchNoConfirmRequest, PlatformsConfirmRequest,
     ExecutionCreate, ExecutionOut,
     BlockingReason, CIGateResult,

@@ -339,3 +339,89 @@ async def get_or_create_platform_user(
     await db.commit()
     await db.refresh(user)
     return user
+
+
+async def get_or_create_feishu_user(
+    db: AsyncSession,
+    *,
+    union_id: str,
+    open_id: str,
+    email: str,
+    name: str,
+    username: str = "",
+) -> PlatformUser:
+    """把飞书身份稳定映射到已有平台用户，避免 OAuth 登录产生重复账号。
+
+    首次绑定顺序：已绑定的 union/open id → 旧外部任务系统 id → 唯一企业邮箱。
+    姓名不是稳定身份，不能用于自动合并账号。
+    """
+    union_id = (union_id or "").strip()
+    open_id = (open_id or "").strip()
+    email = (email or "").strip()
+    name = (name or "").strip()
+    external_ids = [value for value in (union_id, open_id) if value]
+    if not external_ids:
+        raise AuthError("飞书未返回可用于绑定的用户标识")
+
+    clauses = []
+    if union_id:
+        clauses.append(PlatformUser.feishu_union_id == union_id)
+    if open_id:
+        clauses.append(PlatformUser.feishu_open_id == open_id)
+    from sqlalchemy import func, or_
+
+    rows = (await db.execute(select(PlatformUser).where(or_(*clauses)))).scalars().all()
+    if len(rows) > 1:
+        raise AuthError("飞书身份对应到多个平台账号，请联系管理员处理")
+    user = rows[0] if rows else None
+
+    # 兼容历史上外部任务系统字段直接保存飞书 union/open id 或带 feishu: 前缀的记录。
+    if user is None:
+        legacy_ids = external_ids + [f"feishu:{value}" for value in external_ids]
+        rows = (await db.execute(
+            select(PlatformUser).where(PlatformUser.external_task_user_id.in_(legacy_ids))
+        )).scalars().all()
+        if len(rows) == 1:
+            user = rows[0]
+        elif len(rows) > 1:
+            raise AuthError("飞书身份对应到多个历史账号，请联系管理员处理")
+
+    if user is None and email:
+        rows = (await db.execute(
+            select(PlatformUser).where(func.lower(PlatformUser.email) == email.lower())
+        )).scalars().all()
+        if len(rows) == 1:
+            user = rows[0]
+        elif len(rows) > 1:
+            raise AuthError("该企业邮箱对应到多个账号，请联系管理员处理")
+
+    if user is None:
+        user = PlatformUser(
+            id=str(uuid.uuid4()),
+            feishu_union_id=union_id or None,
+            feishu_open_id=open_id or None,
+            email=email or None,
+            name=name,
+            username=await _account_from_name(db, name, username, None),
+            role="admin" if _is_builtin_admin(name, email) else "user",
+            auth_source="feishu",
+        )
+        await _maybe_assign_ai_key(db, user)
+        db.add(user)
+    else:
+        # 一旦绑定，后续直接按稳定 id 命中；不覆盖其原 auth_source、角色或外部任务系统绑定。
+        if union_id and user.feishu_union_id not in (None, union_id):
+            raise AuthError("该账号已绑定其他飞书身份，请联系管理员处理")
+        if open_id and user.feishu_open_id not in (None, open_id):
+            raise AuthError("该账号已绑定其他飞书身份，请联系管理员处理")
+        user.feishu_union_id = union_id or user.feishu_union_id
+        user.feishu_open_id = open_id or user.feishu_open_id
+        user.email = email or user.email
+        user.name = name or user.name
+        if not user.username:
+            user.username = await _account_from_name(db, user.name or "", username, user.id)
+        await _maybe_assign_ai_key(db, user)
+
+    await db.commit()
+    await db.refresh(user)
+    return user

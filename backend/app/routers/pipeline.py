@@ -1,6 +1,7 @@
 """Core data-flow router: requirement → analyze → generate cases (执行测试时惰性生成脚本，见mock_runner.py)."""
 import asyncio
 import logging
+import re
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,6 +15,7 @@ from app.agents import RequirementAnalystAgent, TestCaseGeneratorAgent
 from app.dependencies import get_current_user
 from app.services.ai_key import resolve_user_ai_key, NoAiKeyError
 from app.services import experience_recall
+from app.services.requirement_status import roll_up_requirement_status
 
 router = APIRouter(prefix="/api/pipeline", tags=["pipeline"])
 logger = logging.getLogger(__name__)
@@ -515,6 +517,7 @@ async def _run_analysis_for_slice(slice_id: str, ai_key: str | None = None, mode
             sl.analysis_result = merged
             sl.pending_scope = None  # 增量已并入；全量也清空
             sl.status = "pending_case_generation"
+            await roll_up_requirement_status(db, sl.requirement_id)
             await db.commit()
         except Exception as e:
             await db.rollback()
@@ -578,6 +581,7 @@ async def _run_case_generation_for_slice(slice_id: str, regenerate: bool = False
                 issue_points = [ip for ip in issue_points if ip.get("issue_id") not in covered]
                 if not issue_points:
                     sl.status = "pending_test"
+                    await roll_up_requirement_status(db, sl.requirement_id)
                     await db.commit()
                     return
             confirmation = sl.analysis_confirmation
@@ -674,6 +678,7 @@ async def _run_case_generation_for_slice(slice_id: str, regenerate: bool = False
             sl = await db.get(RequirementSlice, slice_id)
             if sl:
                 sl.status = "pending_test"
+                await roll_up_requirement_status(db, sl.requirement_id)
                 await db.commit()
         except Exception as e:
             await db.rollback()
@@ -827,189 +832,290 @@ async def pipeline_status(req_id: str, slice_id: str | None = None, db: AsyncSes
 # 阶段 B：代码影响 → 增量新增用例 + 已有用例标记（方案 5 阶段B / 8.5）
 # ════════════════════════════════════════════════════════════════════════
 
-def _struct_key(name: str = "", object_: str | None = None, action: str | None = None) -> str:
-    """覆盖项结构键：object+action 归一化（方案 7.4 结构键粗筛降级版）。"""
-    o = "".join((object_ or "").lower().split())
-    a = "".join((action or "").lower().split())
-    return f"{o}|{a}" if (o or a) else "".join((name or "").lower().split())
+async def _repair_vague_cases(basis_title: str, basis: str, cases: list[dict], modules: list[dict],
+                              platforms: list[dict], from_impact: bool = False) -> tuple[list[dict], dict]:
+    """检出预期不可判定的用例，按依据文本（影响生成时是变更影响清单）让模型改写；改写失败则直接丢弃这些用例。
+
+    返回 (处理后的用例, 摘要 {vague_repaired: [标题], vague_dropped: [{title, reason}]})。
+    """
+    from app.services.impact_generation import apply_vague_repairs, find_vague_expectations
+    flagged = [(i, hits) for i, c in enumerate(cases) if (hits := find_vague_expectations(c))]
+    if not flagged:
+        return cases, {"vague_repaired": [], "vague_dropped": []}
+    try:
+        results = await asyncio.wait_for(
+            case_gen.repair_vague_cases(basis_title, basis,
+                                        [{"case": cases[i], "issues": hits} for i, hits in flagged],
+                                        modules, platforms, from_impact=from_impact),
+            timeout=settings.ai_call_timeout_sec,
+        )
+    except Exception as e:  # noqa: BLE001 改写不了就不放行模糊用例
+        logger.warning("模糊预期改写失败[%s]：%s，直接丢弃 %d 条", basis_title, e, len(flagged))
+        results = [None] * len(flagged)
+    kept, repaired, dropped = apply_vague_repairs(
+        cases, [i for i, _ in flagged], results,
+        *(["变更影响清单没有给出该行为的确定结果"] if from_impact else []))
+    logger.info("模糊预期[%s]：命中 %d，改写 %d，丢弃 %d", basis_title, len(flagged), len(repaired), len(dropped))
+    return kept, {"vague_repaired": repaired, "vague_dropped": dropped}
 
 
-def _covered_by_existing(item: dict, existing_index: dict[str, TestCase], existing_cases: list[TestCase]) -> TestCase | None:
-    """判断某建议覆盖项是否已被已有用例覆盖：结构键精确 + name 相似度兜底。"""
-    key = _struct_key(item.get("name", ""), item.get("object"), item.get("action"))
-    if key in existing_index:
-        return existing_index[key]
+async def _generate_impact_cases(
+    db: AsyncSession, req: Requirement, project: Project, rec, scenarios: list[dict],
+    existing_cases: list[TestCase], rules: list,
+) -> dict:
+    """没有存量用例的场景 → 只依据影响结果生成用例（不喂需求原文）→ 与需求下已有用例去重 → 落库待 Review。
+
+    返回生成摘要 {status, created, scenario_ids, feature_ids, dropped_duplicates, error?, _cases}
+    （_cases 由调用方取走做向量同步）。失败不抛：记 status=failed + error，可经接口重试。
+    """
+    from app.services import impact_case_match, quality_rule_engine
+    from app.services.impact_generation import KIND_CHANGED, build_change_focus
+    impact = rec.impact_json or {}
+    focus = build_change_focus(scenarios, impact.get("suggested_validation_items") or [])
+    summary: dict = {"scenario_ids": [s["scenario_id"] for s in scenarios],
+                     "feature_ids": [s["scenario_id"] for s in scenarios if s["kind"] == KIND_CHANGED],
+                     "created": 0, "_cases": []}
+    if not focus:
+        return {**summary, "status": "skipped", "reason": "所有场景都找到了存量用例，或没有行为变化"}
+
+    modules = await _fetch_enum_options(db, "module", parent_key=req.product_line)
+    platforms = await _fetch_enum_options(db, "platform")
+    confirmed_p = (req.analysis_result or {}).get("platforms")
+    if confirmed_p:
+        platforms = [p for p in platforms if p["key"] in confirmed_p]
+    try:
+        cases_data = await asyncio.wait_for(
+            case_gen.generate_from_impact(focus, modules, platforms),
+            timeout=settings.ai_call_timeout_sec,
+        )
+    except Exception as e:  # noqa: BLE001 生成失败不阻断阶段 B 其余步骤（回归标记/二轮问题照常落）
+        logger.warning("代码影响用例生成失败[req=%s impact=%s]：%s", req.id, rec.id, e)
+        msg = "AI 用例生成超时" if isinstance(e, asyncio.TimeoutError) else str(e)[:300]
+        return {**summary, "status": "failed", "error": msg}
+
+    # 不可判定预期兜底：按变更影响清单改写一次，仍不合格或清单确实没给结果的丢弃
+    cases_data, vague = await _repair_vague_cases(
+        "代码变更影响清单（没有需求原文，以下清单即依据）", focus, list(cases_data), modules, platforms,
+        from_impact=True)
+    summary.update(vague)
+
+    # 与需求下已有用例（需求生成的 + 之前变更生成的）去重
+    cases_data, dropped_dups, dedupe_error = await impact_case_match.dedupe(list(cases_data), existing_cases)
+    summary["dropped_duplicates"] = dropped_dups
+    if dedupe_error:
+        summary["dedupe_error"] = dedupe_error
+
+    default_slice_id = None
+    try:
+        from app.routers.requirements import ensure_default_slice
+        _dsl = await ensure_default_slice(db, req.id)
+        default_slice_id = _dsl.id if _dsl else None
+    except Exception:  # noqa: BLE001
+        pass
+
+    created: list[TestCase] = []
+    by_scenario: dict[str, list[str]] = {}
+    known_ids = {s["scenario_id"] for s in scenarios}
+    # 和已有用例重复而剔掉的：该场景已有用例覆盖（需求下之前生成的），不算未覆盖
+    existing_by_scenario: dict[str, list[dict]] = {}
+    for d in dropped_dups:
+        ref = {"case_uuid": d.get("duplicate_uuid"), "case_id": d.get("duplicate_of"), "title": d.get("duplicate_title")}
+        for sid in _case_scenario_ids({"reason": f"{d.get('title') or ''} {d.get('source_reason') or ''}"}, known_ids):
+            if all(x["case_uuid"] != ref["case_uuid"] for x in existing_by_scenario.get(sid, [])):
+                existing_by_scenario.setdefault(sid, []).append(ref)
+    summary["existing_by_scenario"] = existing_by_scenario
+    try:
+        # 写库放进 savepoint：单条用例写失败只回滚本批用例，不连带丢掉阶段 B 的匹配结果与回归标记
+        async with db.begin_nested():
+            pairs: list[tuple[TestCase, dict]] = []
+            for c in _fanout_by_platform(list(cases_data)):
+                tc = await _build_impact_case(db, req, project, rec, c, rules, default_slice_id, existing_cases)
+                db.add(tc)
+                created.append(tc)
+                pairs.append((tc, c))
+            await db.flush()  # flush 后 tc.id 才有值
+        for tc, c in pairs:
+            for sid in _case_scenario_ids(c, known_ids):
+                by_scenario.setdefault(sid, []).append(tc.id)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("代码影响用例写库失败[req=%s impact=%s]：%s", req.id, rec.id, e)
+        return {**summary, "status": "failed", "error": f"用例写库失败：{str(e)[:240]}"}
+    logger.info("代码影响用例生成[req=%s impact=%s]：场景 %d → 用例 %d（去重剔除 %d）",
+                req.id, rec.id, len(scenarios), len(created), len(dropped_dups))
+    return {**summary, "status": "done", "created": len(created), "by_scenario": by_scenario,
+            "case_ids": [tc.id for tc in created], "_cases": created,
+            # 前端在回归范围里逐条展示生成的用例（编号+标题），不用再查一遍用例
+            "case_info": {tc.id: {"case_id": tc.case_id, "title": tc.title} for tc in created}}
+
+
+# 不用 \b：中文也算单词字符，「验证CF-1变化后」里 CF-1 前后没有词边界
+_SCENARIO_ID_RE = re.compile(r"(?<![A-Za-z0-9])(?:CF|AS|SV)-\d+(?!\d)")
+
+
+def _case_scenario_ids(c: dict, known_ids: set[str]) -> list[str]:
+    """生成用例对应清单里的哪个场景：生成 prompt 要求 reason 写明「AS-1 回归：…」，tags 里也常带编号。"""
+    text = " ".join([str(c.get("reason") or ""), " ".join(str(t) for t in c.get("tags") or [])])
+    seen: list[str] = []
+    for sid in _SCENARIO_ID_RE.findall(text):
+        if sid in known_ids and sid not in seen:
+            seen.append(sid)
+    return seen
+
+
+async def _build_impact_case(db: AsyncSession, req: Requirement, project: Project, rec, c: dict, rules: list,
+                             default_slice_id: str | None, existing_cases: list[TestCase]) -> TestCase:
+    from app.services import quality_rule_engine
+    c = {k: v for k, v in c.items() if k in _TC_FIELDS}
+    c = {k: v for k, v in c.items() if not (k in ("sources", "covered_items", "risk_tags") and v is None)}
+    # 变更用例不对应需求问题点（prompt 要求留空，LLM 常把场景名塞进来，超 varchar(50) 会让整批写库失败）
+    c["source_issue_point"] = None
+    # 来源统一标 code_impact，覆盖项挂本次影响记录，便于追溯「哪次变更生成的」
+    c["sources"] = ["code_impact"]
+    for ci in c.get("covered_items") or []:
+        ci["sources"] = ["code_impact"]
+        ci["impact_id"] = rec.id
+    quality_rule_engine.apply_rules_to_case(c, rules)
+    c.pop("required_covered_items", None)
+    tc = TestCase(
+        **c,
+        project_id=req.project_id,
+        requirement_id=req.id,
+        slice_id=default_slice_id,
+        product_line=req.product_line,
+        source_req_id=f"REQ-{req.id}",
+        review_status="pending_review",  # 变更增量用例一律待测试 Review
+        case_id=await _generate_case_id(db, project),
+        last_status="not_run",
+        script_status="pending",
+    )
+    # 与需求下已有用例标题高度相似的，挂 similar_case_id 交 Review 时比对（不自动丢弃）
+    best, best_score = None, 0.0
     for ec in existing_cases:
-        for ci in ec.covered_items or []:
-            if _title_similarity(item.get("name", ""), ci.get("name", "")) >= 0.6:
-                return ec
-    return None
+        score = _title_similarity(tc.title or "", ec.title or "")
+        if score > best_score:
+            best, best_score = ec, score
+    if best is not None and best_score >= 0.6:
+        tc.similar_case_id = best.id
+    return tc
 
 
-def _suggested_to_covered_item(s: dict) -> dict:
-    """suggested_validation_item → covered_item（source=code_impact）。"""
-    from app.agents.testcase_generator import normalize_covered_items
-    raw = {
-        "name": s.get("item"),
-        "object": s.get("object") or (s.get("item") or "")[:20],
-        "action": s.get("action") or "验证",
-        "expected": s.get("expected") or s.get("item"),
-        "scenario_type": s.get("scenario_type") or "正常路径",
-        "risk_tags": s.get("risk_tags") or [],
-        "priority": s.get("priority"),
-        "reason": s.get("reason"),
-        "sources": ["code_impact"],
-    }
-    return normalize_covered_items([raw], default_sources=["code_impact"])[0]
+async def run_impact_incremental(record_id: str, *, generate: bool = True,
+                                 scenario_ids: list[str] | None = None) -> dict:
+    """消费一次代码影响分析结果，做阶段 B 增量。返回 {gap_created, regression_marked}。
 
-
-async def run_impact_incremental(record_id: str) -> dict:
-    """消费一次代码影响分析结果，做阶段 B 增量。返回 {gap_created, regression_marked, pending_questions}。
-
-    - suggested_validation_items → covered_items(code_impact)；
-    - 与需求下全部已有用例的 covered_items 比对；
-    - 缺口项 → 增量新建用例(source=code_impact)，应用硬规则；
-    - 命中已有用例 → 标 regression_flag=need_regression；
-    - pending_questions 追加进 requirement.analysis_result，状态 pending_second_round。
-    多 MR 天然累积不重复（比对的是需求下全部已有覆盖项）。
+    - 影响结果拆成场景：直接改动的变化点 / 受波及场景 / 未归属的建议验证项；
+    - 每个场景去所属项目**已入库用例**里按场景语义找存量用例（impact_case_match，结果写 impact_json.case_match）：
+      只有改动涉及用例验证点才算命中；预期会变 → regression_flag=need_adjust，预期不变 → need_regression，
+      标记记下来源变更；本次分析之前打过、这次不再命中的标记撤掉。不需要关联需求，有项目就能匹配；
+    - 关联了需求且 generate=True：没找到存量用例的场景 → 只依据影响结果生成用例（不喂需求原文），
+      与需求下已有用例去重后落库待 Review，摘要写 impact_json.generation；
+      未关联需求时 generation 记 skipped（只匹配不生成）；generate=False（重新匹配）时保留上次的生成结果；
+    - scenario_ids（按回归范围生成）：只为这些场景生成，不管有没有存量用例；沿用已有的匹配结果不重跑匹配，
+      生成结果累加到上次的（case_ids / by_scenario 合并），已生成的场景再选会与已有用例去重；
+    多 MR 天然累积不重复（去重比对的是需求下全部已有用例，含之前变更生成的）。
     """
     from app.database import AsyncSessionLocal
     from app.models import ChangeImpactRecord
-    from app.services import quality_rule_engine
-    from app.agents.testcase_generator import normalize_covered_items
+    from app.services import impact_case_match, quality_rule_engine, regression_flags
+    from app.services.impact_generation import impact_scenarios
 
+    empty = {"gap_created": 0, "regression_marked": 0}
     async with AsyncSessionLocal() as db:
         rec = await db.get(ChangeImpactRecord, record_id)
-        if not rec or not rec.requirement_id or not rec.impact_json:
-            return {"gap_created": 0, "regression_marked": 0, "pending_questions": 0}
-        req = await db.get(Requirement, rec.requirement_id)
-        if not req:
-            return {"gap_created": 0, "regression_marked": 0, "pending_questions": 0}
-        project = await db.get(Project, req.project_id)
-
+        if not rec or not rec.impact_json:
+            return empty
+        req = await db.get(Requirement, rec.requirement_id) if rec.requirement_id else None
+        project_id = req.project_id if req else rec.project_id
+        if not project_id:
+            return empty
+        if rec.project_id != project_id:
+            rec.project_id = project_id
+        project = await db.get(Project, project_id)
         impact = rec.impact_json
-        suggested = impact.get("suggested_validation_items") or []
-        scope = impact.get("impact_scope") or {}
-        rules = await quality_rule_engine.load_active_rules(db)
 
-        existing_cases = (await db.execute(
-            select(TestCase).where(
-                TestCase.requirement_id == req.id, TestCase.deleted_at.is_(None),
-            )
-        )).scalars().all()
-        existing_index: dict[str, TestCase] = {}
-        for ec in existing_cases:
-            for ci in ec.covered_items or []:
-                existing_index.setdefault(_struct_key(ci.get("name", ""), ci.get("object"), ci.get("action")), ec)
+        # 场景 → 已入库用例（按场景语义，不按接口/页面标识）
+        scenarios = impact_scenarios(impact)
+        prev_match = impact.get("case_match") or {}
+        reuse_match = bool(scenario_ids) and prev_match.get("status") not in (None, "failed") \
+            and "scenarios" in prev_match
+        if reuse_match:
+            # 按选定范围生成：匹配结果已在，不重跑（省一次 LLM），回归标记也不动
+            match = {k: v for k, v in prev_match.items() if k != "scenarios"}
+            hits = {s["scenario_id"]: s.get("hits") or [] for s in prev_match["scenarios"]}
+            library = []
+        else:
+            library = (await db.execute(
+                select(TestCase).where(
+                    TestCase.project_id == project_id, TestCase.in_library.is_(True),
+                    TestCase.deleted_at.is_(None),
+                ).order_by(TestCase.case_id)
+            )).scalars().all()
+            match = await impact_case_match.match_library(scenarios, library)
+            hits = match.get("hits") or {}
+        prev_generation = (impact.get("generation") or {})
+        if reuse_match:
+            # 没重跑匹配，回归标记数沿用上次
+            adjust_n = prev_generation.get("adjust_marked") or 0
+            regression_n = prev_generation.get("regression_marked") or 0
+        elif match.get("status") == "failed":
+            # 匹配失败不动标记：已有标记可能是上次成功匹配打的，撤掉会丢信息
+            adjust_n = regression_n = 0
+        else:
+            adjust_hit, regression_hit, _ = regression_flags.apply_match(
+                {tc.id: tc for tc in library}, scenarios, hits, rec.id)
+            adjust_n, regression_n = len(adjust_hit), len(regression_hit)
+        base_impact = dict(rec.impact_json or {})
+        base_impact["case_match"] = {
+            **{k: v for k, v in match.items() if k != "hits"},
+            "scenarios": [{"scenario_id": s["scenario_id"], "kind": s["kind"], "scenario": s["scenario"],
+                           "hits": hits.get(s["scenario_id"]) or []} for s in scenarios],
+        }
+        base_impact.pop("graph_expansion", None)  # 旧版本地图谱扩散的结果，已下线
+        rec.impact_json = base_impact
+        unmatched = [s for s in scenarios if not hits.get(s["scenario_id"])]
 
-        gap_items: list[dict] = []
-        regression_hit: set[str] = set()
-        for s in suggested:
-            hit = _covered_by_existing(s, existing_index, existing_cases)
-            if hit is not None:
-                regression_hit.add(hit.id)
-            else:
-                gap_items.append(s)
-
-        # 命中已有用例 → 标记需回归（页面结构受影响的可后续细分 need_adjust，MVP 统一 need_regression）
-        for ec in existing_cases:
-            if ec.id in regression_hit and ec.regression_flag != "need_adjust":
-                ec.regression_flag = "need_regression"
-
-        # 缺口项 → 增量新建用例（一项一条，带 covered_item(code_impact)，应用硬规则）
-        default_slice_id = None
-        try:
-            from app.routers.requirements import ensure_default_slice
-            _dsl = await ensure_default_slice(db, req.id)
-            default_slice_id = _dsl.id if _dsl else None
-        except Exception:  # noqa: BLE001
-            pass
-
-        gap_created = 0
         _new_gap_cases: list[TestCase] = []
-        affected_pages = list(scope.get("affected_pages") or [])
-        affected_apis = list(scope.get("affected_apis") or [])
-        # 阶段五：图谱扩散补全影响面（与 skill impact_scope 合并去重），失败保持原值
-        try:
-            from app.services.graph import expander
-            seeds = list(scope.get("affected_services") or []) + affected_apis
-            if seeds:
-                exp = await expander.expand_pages_apis(db, seeds, max_hops=3 if (scope.get("overall_risk") == "P0") else 2)
-                affected_pages = list(dict.fromkeys(affected_pages + exp["affected_pages"]))
-                affected_apis = list(dict.fromkeys(affected_apis + exp["affected_apis"]))
-                base_impact = dict(rec.impact_json or {})
-                base_impact["graph_expansion"] = exp["detail"]
-                rec.impact_json = base_impact
-        except Exception:  # noqa: BLE001
-            pass
-        for s in gap_items:
-            ci = _suggested_to_covered_item(s)
-            case_dict = {
-                "title": s.get("item"),
-                "priority": s.get("priority") or "P1",
-                "covered_items": [ci],
-                "risk_tags": list(ci.get("risk_tags") or []),
-                "matched_rules": [],
-                "reason": f"代码影响分析建议：{s.get('reason') or s.get('item')}",
-            }
-            quality_rule_engine.apply_rules_to_case(case_dict, rules)
-            tc = TestCase(
-                project_id=req.project_id,
-                requirement_id=req.id,
-                slice_id=default_slice_id,
-                product_line=req.product_line,
-                source_req_id=f"REQ-{req.id}",
-                title=case_dict["title"],
-                priority=case_dict["priority"],
-                case_type="ui",
-                preconditions=[],
-                steps=[],
-                expected_result=s.get("expected") or s.get("item"),
-                covered_items=case_dict["covered_items"],
-                sources=["code_impact"],
-                risk_tags=case_dict["risk_tags"],
-                matched_rules=case_dict.get("matched_rules") or [],
-                reason=case_dict["reason"],
-                affected_page_nodes=affected_pages or None,
-                affected_api_nodes=affected_apis or None,
-                regression_flag=None,
-                review_status="pending_review",  # 增量用例待测试 Review
-                case_id=await _generate_case_id(db, project),
-                last_status="not_run",
-                script_status="pending",
-            )
-            db.add(tc)
-            _new_gap_cases.append(tc)
-            gap_created += 1
+        if not req:
+            generation = {"status": "skipped", "reason": "未关联需求：只匹配存量用例，不生成新用例",
+                          "created": 0, "scenario_ids": [s["scenario_id"] for s in unmatched]}
+        elif not generate:
+            # 只重新匹配：沿用上次的生成结果；之前没生成过的如实记「未生成」
+            generation = {k: v for k, v in prev_generation.items()
+                          if k not in ("regression_marked", "adjust_marked", "scenarios_total", "rematching")}
+            if not generation.get("status"):
+                generation = {"status": "skipped", "reason": "只重新匹配了存量用例，未生成用例", "created": 0,
+                              "scenario_ids": [s["scenario_id"] for s in unmatched]}
+        else:
+            existing_cases = (await db.execute(
+                select(TestCase).where(
+                    TestCase.requirement_id == req.id, TestCase.deleted_at.is_(None),
+                )
+            )).scalars().all()
+            rules = await quality_rule_engine.load_active_rules(db)
+            if scenario_ids:
+                # 按选定的回归范围生成（不管有没有存量用例），结果累加到上次的生成上
+                targets = [s for s in scenarios if s["scenario_id"] in set(scenario_ids)]
+                generation = await _generate_impact_cases(db, req, project, rec, targets, existing_cases, rules)
+                _new_gap_cases = generation.pop("_cases", [])
+                generation = _merge_generation(prev_generation, generation)
+            else:
+                # 没有存量用例的场景 → 只依据影响结果生成：步骤/预期/锚点齐全，单端/原子化规则照常生效
+                generation = await _generate_impact_cases(db, req, project, rec, unmatched, existing_cases, rules)
+                _new_gap_cases = generation.pop("_cases", [])
+        gap_created = len(_new_gap_cases)
 
-        # 阶段四：复用判断（可复用/需调整/需新增）存入 impact_json，供前端复用清单
-        try:
-            from app.services import case_reuse
-            reuse = await case_reuse.judge(
-                db, project_id=req.project_id, requirement_id=req.id,
-                suggested_items=[{"name": s.get("item"), "object": s.get("object"), "action": s.get("action")} for s in suggested],
-                changed_url_patterns=set(affected_pages or []),
-            )
-            base_impact = dict(rec.impact_json or {})
-            base_impact["reuse"] = reuse
-            rec.impact_json = base_impact
-        except Exception:  # noqa: BLE001
-            pass
+        # 代码变更影响不产出待确认问题：清掉以前追加进需求的（from_impact 标记的那些）
+        if req and (req.analysis_result or {}).get("pending_second_round"):
+            base = dict(req.analysis_result)
+            kept = [q for q in base["pending_second_round"] if not (isinstance(q, dict) and q.get("from_impact"))]
+            if len(kept) != len(base["pending_second_round"]):
+                base["pending_second_round"] = kept
+                req.analysis_result = base
 
-        # pending_questions 追加进需求 analysis_result（pending_second_round，方案 8.6）
-        pqs = impact.get("pending_questions") or []
-        pq_count = 0
-        if pqs:
-            base = dict(req.analysis_result or {})
-            second = list(base.get("pending_second_round") or [])
-            existing_q = {q.get("question") if isinstance(q, dict) else q for q in second}
-            for q in pqs:
-                if q not in existing_q:
-                    second.append({"question": q, "status": "pending", "from_impact": rec.id})
-                    pq_count += 1
-            base["pending_second_round"] = second
-            req.analysis_result = base
-
+        base_impact = dict(rec.impact_json or {})
+        base_impact["generation"] = {**generation, "regression_marked": regression_n,
+                                     "adjust_marked": adjust_n, "scenarios_total": len(scenarios)}
+        rec.impact_json = base_impact
         await db.commit()
         # 阶段四：新缺口用例同步向量索引
         try:
@@ -1018,6 +1124,31 @@ async def run_impact_incremental(record_id: str) -> dict:
                 await sync_case_vectors(db, tc)
         except Exception:  # noqa: BLE001
             pass
-        logger.info("阶段B增量[req=%s impact=%s]：缺口新增 %d，命中标回归 %d，二轮问题 %d",
-                    req.id, record_id, gap_created, len(regression_hit), pq_count)
-        return {"gap_created": gap_created, "regression_marked": len(regression_hit), "pending_questions": pq_count}
+        logger.info("阶段B增量[req=%s impact=%s]：场景 %d，存量命中 需调整 %d/需回归 %d，新增 %d",
+                    rec.requirement_id, record_id, len(scenarios), adjust_n, regression_n, gap_created)
+        return {"gap_created": gap_created, "regression_marked": regression_n + adjust_n}
+
+
+def _merge_generation(prev: dict, cur: dict) -> dict:
+    """按回归范围追加生成：本次结果并到上次的上（用例、场景→用例映射累加），本次失败/跳过不抹掉上次已生成的。"""
+    prev = {k: v for k, v in prev.items()
+            if k not in ("regression_marked", "adjust_marked", "scenarios_total", "rematching", "generating")}
+    by_scenario = {k: list(v) for k, v in (prev.get("by_scenario") or {}).items()}
+    for sid, ids in (cur.get("by_scenario") or {}).items():
+        by_scenario.setdefault(sid, []).extend(i for i in ids if i not in by_scenario[sid])
+    case_ids = list(prev.get("case_ids") or [])
+    case_ids += [i for i in cur.get("case_ids") or [] if i not in case_ids]
+    scenario_ids = list(prev.get("scenario_ids") or [])
+    scenario_ids += [i for i in cur.get("scenario_ids") or [] if i not in scenario_ids]
+    existing = {k: list(v) for k, v in (prev.get("existing_by_scenario") or {}).items()}
+    for sid, refs in (cur.get("existing_by_scenario") or {}).items():
+        have = {x.get("case_uuid") for x in existing.get(sid, [])}
+        existing.setdefault(sid, []).extend(x for x in refs if x.get("case_uuid") not in have)
+    merged = {**prev, **cur, "by_scenario": by_scenario, "case_ids": case_ids, "scenario_ids": scenario_ids,
+              "existing_by_scenario": existing, "case_info": {**(prev.get("case_info") or {}), **(cur.get("case_info") or {})},
+              "created": len(case_ids), "last_created": cur.get("created", 0)}
+    if cur.get("status") != "done" and prev.get("status") == "done":
+        # 本次没生成出来：保留上次「已生成」的状态，失败原因单独给出
+        merged.update(status="done", last_error=cur.get("error") or cur.get("reason"))
+        merged.pop("error", None)
+    return merged

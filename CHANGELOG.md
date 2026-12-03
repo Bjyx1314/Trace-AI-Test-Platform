@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.0.0 - 2026-12-03
+
+### 中文
+
+- 新增基于 Guardian 的多仓库代码变更集、依赖影响面和代码图谱概览，平台不保存业务仓库凭据。
+- 将代码影响结果连接到用例资产，支持回归范围匹配、需要回归/需要调整标记和影响用例生成。
+- 新增可配置角色与菜单权限，管理员可以创建角色并为角色分配平台菜单。
+- 新增可选飞书 OAuth 登录，并将飞书稳定身份映射到已有平台用户；未配置凭据时默认关闭。
+- 新增面向 AI 工具的直接用例导入接口，归属需求名称必填且不要求预先导入需求；单次最多 500 条。
+- 补充需求切片状态汇总、登录后原页面回跳和用例库图表溢出修复。
+- 完成公开仓库去内部化、敏感信息审计、数据库迁移校验、后端测试和前端生产构建。
+
+### English
+
+- Added Guardian-backed multi-repository change sets, dependency impact analysis, and code graph summaries without storing business repository credentials in TraceAI.
+- Connected code impact results to testcase assets with regression matching, regression/adjustment flags, and impacted-case generation.
+- Added configurable roles and menu permissions managed by platform administrators.
+- Added optional Feishu OAuth with stable identity mapping to existing platform users; the integration stays disabled until credentials are configured.
+- Added a direct AI testcase import API with a required standalone requirement name and a 500-case batch limit.
+- Added requirement-slice status rollups, post-login return routing, and testcase dashboard overflow fixes.
+- Completed public-repository generalization, secret scanning, migration validation, backend tests, and a production frontend build.
+
 ## 2026-08-19
 
 ### 中文

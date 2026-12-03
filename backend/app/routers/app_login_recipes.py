@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.dependencies import get_current_user
+from app.dependencies import get_current_user, require_admin
 from app.models import AppLoginRecipe
 
 router = APIRouter(prefix="/api/app-login-recipes", tags=["app-login-recipes"])
@@ -39,7 +39,7 @@ def _out(r: AppLoginRecipe) -> dict:
 
 
 @router.get("")
-async def list_recipes(db: AsyncSession = Depends(get_db)):
+async def list_recipes(db: AsyncSession = Depends(get_db), _: dict = Depends(get_current_user)):
     """列出全部配方（含停用），管理页用。"""
     stmt = select(AppLoginRecipe).order_by(AppLoginRecipe.created_at.desc())
     return [_out(r) for r in (await db.execute(stmt)).scalars().all()]
@@ -47,7 +47,7 @@ async def list_recipes(db: AsyncSession = Depends(get_db)):
 
 @router.post("", status_code=201)
 async def create_recipe(body: RecipeIn, db: AsyncSession = Depends(get_db),
-                        current_user: dict = Depends(get_current_user)):
+                        current_user: dict = Depends(require_admin)):
     if not body.name or not body.match_keywords:
         raise HTTPException(400, "name 与 match_keywords 必填")
     r = AppLoginRecipe(
@@ -63,7 +63,7 @@ async def create_recipe(body: RecipeIn, db: AsyncSession = Depends(get_db),
 
 @router.put("/{recipe_id}")
 async def update_recipe(recipe_id: str, body: RecipeIn, db: AsyncSession = Depends(get_db),
-                        current_user: dict = Depends(get_current_user)):
+                        current_user: dict = Depends(require_admin)):
     r = await db.get(AppLoginRecipe, recipe_id)
     if not r:
         raise HTTPException(404, "配方不存在")
@@ -80,7 +80,7 @@ async def update_recipe(recipe_id: str, body: RecipeIn, db: AsyncSession = Depen
 
 @router.delete("/{recipe_id}", status_code=204)
 async def delete_recipe(recipe_id: str, db: AsyncSession = Depends(get_db),
-                        current_user: dict = Depends(get_current_user)):
+                        current_user: dict = Depends(require_admin)):
     r = await db.get(AppLoginRecipe, recipe_id)
     if not r:
         raise HTTPException(404, "配方不存在")

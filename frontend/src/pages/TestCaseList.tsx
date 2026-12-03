@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Table, Button, Tag, Space, Typography, Input, Select, Drawer, Descriptions, List,
-  Popconfirm, Empty, Card, Modal, Form, message, Spin, Row, Col, Tabs, Dropdown, Upload,
+  Popconfirm, Empty, Card, Modal, Form, message, Spin, Row, Col, Tabs, Dropdown, Upload, Alert, Tooltip,
 } from 'antd'
 import {
   ArrowLeftOutlined, HistoryOutlined, FileTextOutlined, DeleteOutlined,
@@ -14,7 +14,14 @@ import CaseCoveredItemsBlock from '../components/CaseCoveredItemsBlock'
 import { useProjectStore } from '../store/projectStore'
 import { confirmDialog } from '../components/ConfirmModal'
 import { PANEL_CARD_STYLE, PRIMARY_COLOR } from '../styles/theme'
+import type { RegressionContext } from '../types/api'
 import dayjs from 'dayjs'
+
+// 代码变更打的回归标记
+const REGRESSION_TAG: Record<string, { text: string; color: string; tip: string }> = {
+  need_adjust: { text: '需调整', color: 'warning', tip: '代码变更直接改动了这条用例经过的功能，旧预期可能已不成立，按变化调整后再回归' },
+  need_regression: { text: '需回归', color: 'processing', tip: '代码变更波及这条用例经过的功能，需要重新执行确认未受影响' },
+}
 
 // 优先级发光胶囊样式：统一视觉，取代红橙蓝混搭
 const PRIORITY_PILL: Record<string, { bg: string; color: string; border: string }> = {
@@ -77,6 +84,13 @@ export default function TestCaseList() {
   const [projectFilter, setProjectFilter] = useState<string | undefined>(
     searchParams.get('project_id') || undefined,
   )
+  // 回归标记筛选：'any'=有标记 / need_adjust / need_regression
+  const [regressionFilter, setRegressionFilter] = useState<string | undefined>(
+    searchParams.get('regression') || undefined,
+  )
+  // 深链 ?case=<id>：从代码影响分析点进来，加载后直接打开该用例详情（只打开一次）
+  const deepLinkCase = useRef<string | null>(searchParams.get('case'))
+  const [regCtx, setRegCtx] = useState<RegressionContext | null>(null)
 
   const [moduleOptions, setModuleOptions] = useState<any[]>([])
   const [platformOptions, setPlatformOptions] = useState<any[]>([])
@@ -84,6 +98,7 @@ export default function TestCaseList() {
   const [data, setData] = useState<any[]>([])
   const [loading, setLoading] = useState(false)
   const [activeTab, setActiveTab] = useState<'all' | 'trash'>('all')
+  const [importRequirementName, setImportRequirementName] = useState('')
 
   // Detail + edit
   const [selected, setSelected] = useState<any>(null)
@@ -104,11 +119,12 @@ export default function TestCaseList() {
   }
 
   const runExecution = async (caseIds: string[], runMode: string = 'fresh', accountOverrides?: Record<string, any>, targetDevice?: string | null, env?: string, packageOverrides?: Record<string, string>, appLogin?: Record<string, any>) => {
-    if (!selected) return
+    const first = data.find((c: any) => c.id === caseIds[0])
+    if (!first) return
     try {
       await executionsApi.create({
-        project_id: selected.project_id,
-        name: `${selected.title} - 执行测试`,
+        project_id: first.project_id,
+        name: caseIds.length === 1 ? `${first.title} - 执行测试` : `用例库批量执行（${caseIds.length} 条）`,
         case_ids: caseIds,
         run_mode: runMode,
         account_overrides: accountOverrides && Object.keys(accountOverrides).length ? accountOverrides : undefined,
@@ -191,11 +207,46 @@ export default function TestCaseList() {
       ? testCasesApi.trash({ project_id: pid })
       : testCasesApi.list({ project_id: pid, priority, library_only: true })
     req
-      .then((r) => setData(r.data))
+      .then((r) => {
+        setData(r.data)
+        const want = deepLinkCase.current
+        if (want && activeTab === 'all') {
+          deepLinkCase.current = null
+          const hit = r.data.find((c: any) => c.id === want)
+          // 不在当前项目视图里的（如跨项目点进来）单独取一次
+          if (hit) setSelected(hit)
+          else testCasesApi.get(want).then((x) => setSelected(x.data)).catch(() => message.warning('该用例不存在或已删除'))
+        }
+      })
       .finally(() => setLoading(false))
   }
 
   useEffect(load, [priority, currentProject?.id, projectFilter, activeTab])
+
+  // 打开详情时取回归标记的来由（哪次变更、命中哪些场景、变化前后）
+  useEffect(() => {
+    setRegCtx(null)
+    if (!selected?.regression_flag || !selected.regression_impact_id) return
+    let alive = true
+    testCasesApi.regressionContext(selected.id).then((r) => { if (alive) setRegCtx(r.data) }).catch(() => {})
+    return () => { alive = false }
+  }, [selected?.id, selected?.regression_flag, selected?.regression_impact_id])
+
+  // 人工处理回归标记：clear=无需回归 / adjusted=无需调整（改为需回归）
+  const handleRegressionFlag = async (caseIds: string[], action: 'clear' | 'adjusted') => {
+    try {
+      const r = await testCasesApi.regressionFlag(caseIds, action)
+      message.success(action === 'clear' ? `已清除 ${r.data.count} 条用例的回归标记` : '已改为需回归')
+      const next = action === 'clear' ? null : 'need_regression'
+      setData((prev) => prev.map((c) => (caseIds.includes(c.id) && (action === 'clear' || c.regression_flag === 'need_adjust')
+        ? { ...c, regression_flag: next, regression_impact_id: action === 'clear' ? null : c.regression_impact_id } : c)))
+      if (selected && caseIds.includes(selected.id)) {
+        setSelected((s: any) => (s ? { ...s, regression_flag: next, regression_impact_id: action === 'clear' ? null : s.regression_impact_id } : s))
+      }
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || '操作失败')
+    }
+  }
 
   const handleRestore = (row: any) => {
     testCasesApi.restore(row.id).then(() => {
@@ -220,12 +271,15 @@ export default function TestCaseList() {
   const isAutoCase = (d: any) => !!d.last_status && d.last_status !== 'not_run' && !isManualCase(d)
 
   const filtered = data.filter((d) => {
-    if (search && !d.title.toLowerCase().includes(search.toLowerCase())) return false
+    if (search && !d.title.toLowerCase().includes(search.toLowerCase())
+      && !(d.requirement_title || '').toLowerCase().includes(search.toLowerCase())) return false
     if (moduleFilter && !(d.modules || []).includes(moduleFilter)) return false
     if (platformFilter && !(d.platforms || []).includes(platformFilter)) return false
     if (caseTypeFilter && d.case_type !== caseTypeFilter) return false
     if (autoFilter === 'auto' && !isAutoCase(d)) return false
     if (autoFilter === 'manual' && !isManualCase(d)) return false
+    if (regressionFilter === 'any' && !d.regression_flag) return false
+    if (regressionFilter && regressionFilter !== 'any' && d.regression_flag !== regressionFilter) return false
     return true
   })
 
@@ -285,7 +339,7 @@ export default function TestCaseList() {
     try {
       const values = await form.validateFields()
       setSaving(true)
-      await testCasesApi.update(selected.id, {
+      const r = await testCasesApi.update(selected.id, {
         project_id: selected.project_id,
         requirement_id: selected.requirement_id,
         product_line: selected.product_line,
@@ -294,8 +348,10 @@ export default function TestCaseList() {
         tags: selected.tags,
         ...values,
       })
-      message.success('保存成功')
-      const updated = { ...selected, ...values }
+      // 「需调整」的用例改过内容后后端会降为「需回归」，以返回值为准
+      message.success(selected.regression_flag === 'need_adjust' && r.data.regression_flag === 'need_regression'
+        ? '保存成功，已改为需回归，执行通过后自动清除标记' : '保存成功')
+      const updated = { ...selected, ...values, regression_flag: r.data.regression_flag }
       setSelected(updated)
       setEditMode(false)
       load()
@@ -324,10 +380,13 @@ export default function TestCaseList() {
   const exportPid = projectFilter ?? currentProject?.id
   const handleImport = async (file: File) => {
     if (!exportPid) { message.warning('请先选择项目后再导入'); return false }
+    const requirementName = importRequirementName.trim()
+    if (!requirementName) { message.warning('请先填写归属需求名称'); return false }
     const hide = message.loading('正在导入解析…', 0)
     try {
-      const r = await testCasesApi.importCases(file, exportPid)
+      const r = await testCasesApi.importCases(file, exportPid, requirementName)
       message.success(`已导入 ${r.data.created} 条用例`)
+      setImportRequirementName('')
       load()
     } catch (e: any) {
       message.error(e?.response?.data?.detail || '导入失败，请检查文件格式')
@@ -341,6 +400,7 @@ export default function TestCaseList() {
   if (caseTypeFilter) activeFilters.push(`场景类型: ${caseTypeFilter}`)
   if (priority) activeFilters.push(`优先级: ${priority}`)
   if (autoFilter) activeFilters.push(`执行方式: ${autoFilter === 'auto' ? '自动测试' : '手动测试'}`)
+  if (regressionFilter) activeFilters.push(`回归标记: ${regressionFilter === 'any' ? '全部' : REGRESSION_TAG[regressionFilter]?.text}`)
 
   const columns = [
     { title: '用例ID', dataIndex: 'case_id', key: 'case_id', width: 110 },
@@ -354,8 +414,29 @@ export default function TestCaseList() {
         >
           <FileTextOutlined style={{ color: '#94A3B8' }} />
           {v}
+          {row.regression_flag && REGRESSION_TAG[row.regression_flag] && (
+            <Tooltip title={REGRESSION_TAG[row.regression_flag].tip}>
+              <Tag color={REGRESSION_TAG[row.regression_flag].color} style={{ marginInlineEnd: 0 }}>
+                {REGRESSION_TAG[row.regression_flag].text}
+              </Tag>
+            </Tooltip>
+          )}
         </a>
       ),
+    },
+    {
+      title: '归属需求',
+      dataIndex: 'requirement_title',
+      key: 'requirement_title',
+      width: 220,
+      ellipsis: true,
+      render: (value: string | null, row: any) => value
+        ? row.requirement_id ? (
+            <Tooltip title={value}>
+              <a onClick={() => navigate(`/requirements/${row.requirement_id}`)}>{value}</a>
+            </Tooltip>
+          ) : <Tooltip title={value}><span>{value}</span></Tooltip>
+        : <Typography.Text type="secondary">未关联</Typography.Text>,
     },
     {
       title: '模块',
@@ -492,6 +573,17 @@ export default function TestCaseList() {
                 ] }}>
                   <Button size="small">导出选中（{selectedKeys.length}）▾</Button>
                 </Dropdown>
+                {activeTab === 'all' && (
+                  <Button size="small" type="primary" icon={<ThunderboltOutlined />} onClick={() => openExecModal(selectedKeys)}>
+                    执行选中（{selectedKeys.length}）
+                  </Button>
+                )}
+                {activeTab === 'all' && data.some((c) => selectedKeys.includes(c.id) && c.regression_flag) && (
+                  <Button size="small" onClick={async () => {
+                    const ids = data.filter((c) => selectedKeys.includes(c.id) && c.regression_flag).map((c) => c.id)
+                    if (await confirmDialog({ title: '清除回归标记', desc: `确认这 ${ids.length} 条用例无需回归？标记清除后不再提示。`, ok: '清除' })) handleRegressionFlag(ids, 'clear')
+                  }}>清除回归标记</Button>
+                )}
                 {activeTab === 'trash'
                   ? <Button size="small" danger onClick={handleBatchPurge}>永久删除（{selectedKeys.length}）</Button>
                   : <Button size="small" danger onClick={handleBatchDelete}>批量删除（{selectedKeys.length}）</Button>}
@@ -503,8 +595,21 @@ export default function TestCaseList() {
             ] }}>
               <Button size="small">导出 ▾</Button>
             </Dropdown>
-            <Upload showUploadList={false} accept=".xmind,.xlsx,.xls,.md,.markdown,.docx,.doc" beforeUpload={handleImport}>
-              <Button size="small" type="primary">导入用例</Button>
+            <Input
+              size="small"
+              value={importRequirementName}
+              onChange={(event) => setImportRequirementName(event.target.value)}
+              placeholder="导入归属需求名称（必填）"
+              maxLength={500}
+              style={{ width: 220 }}
+            />
+            <Upload
+              showUploadList={false}
+              accept=".xmind,.xlsx,.xls,.md,.markdown,.docx,.doc"
+              beforeUpload={handleImport}
+              disabled={!importRequirementName.trim()}
+            >
+              <Button size="small" type="primary" disabled={!importRequirementName.trim()}>导入用例</Button>
             </Upload>
             {activeFilters.length > 0 && (
               <Button
@@ -515,6 +620,7 @@ export default function TestCaseList() {
                   setPlatformFilter(undefined)
                   setCaseTypeFilter(undefined)
                   setAutoFilter(undefined)
+                  setRegressionFilter(undefined)
                   setProjectFilter(undefined)
                 }}
               >
@@ -579,6 +685,18 @@ export default function TestCaseList() {
             ]}
           />
           <Select
+            placeholder="回归标记"
+            allowClear
+            style={{ width: 130 }}
+            value={regressionFilter}
+            onChange={setRegressionFilter}
+            options={[
+              { value: 'any', label: `有回归标记（${data.filter((d) => d.regression_flag).length}）` },
+              { value: 'need_adjust', label: '需调整' },
+              { value: 'need_regression', label: '需回归' },
+            ]}
+          />
+          <Select
             placeholder="项目筛选"
             allowClear
             style={{ width: 160 }}
@@ -595,7 +713,7 @@ export default function TestCaseList() {
           columns={columns}
           loading={loading}
           rowSelection={{ selectedRowKeys: selectedKeys, onChange: (k) => setSelectedKeys(k as string[]) }}
-          scroll={{ x: 1300 }}
+          scroll={{ x: 1520 }}
           pagination={{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: [10, 20, 50, 100], showTotal: (t) => `共 ${t} 条` }}
           locale={{
             emptyText: (
@@ -662,6 +780,45 @@ export default function TestCaseList() {
       >
         {selected && !editMode && (
           <>
+            {selected.regression_flag && REGRESSION_TAG[selected.regression_flag] && (
+              <Alert
+                showIcon style={{ marginBottom: 16 }}
+                type={selected.regression_flag === 'need_adjust' ? 'warning' : 'info'}
+                message={
+                  <span>
+                    {REGRESSION_TAG[selected.regression_flag].text}：{REGRESSION_TAG[selected.regression_flag].tip}
+                    {regCtx?.repo_label && <span style={{ color: '#94A3B8' }}>（来自变更 {regCtx.repo_label}{regCtx.created_at ? ` · ${dayjs(regCtx.created_at).format('MM-DD HH:mm')}` : ''}）</span>}
+                  </span>
+                }
+                description={(regCtx?.scenarios.length ?? 0) > 0 ? (
+                  <div style={{ fontSize: 12 }}>
+                    {regCtx!.scenarios.map((s) => (
+                      <div key={s.scenario_id} style={{ marginTop: 6 }}>
+                        <div>
+                          <Tag color={s.kind === 'changed' ? 'gold' : 'geekblue'}>{s.kind === 'changed' ? `直接改动${s.change_type ? `·${s.change_type}` : ''}` : s.kind === 'affected' ? '受波及' : '补充验证'}</Tag>
+                          <b>{s.scenario}</b>
+                        </div>
+                        {s.before && <div style={{ color: '#999' }}>变化前：{s.before}</div>}
+                        {s.after && <div>{s.kind === 'changed' ? '变化后' : '应保持'}：{s.after}</div>}
+                        {s.kind !== 'changed' && s.reason && <div style={{ color: '#999' }}>受波及原因：{s.reason}</div>}
+                        {s.hit_reason && <div style={{ color: '#999' }}>命中依据：{s.hit_reason}</div>}
+                      </div>
+                    ))}
+                  </div>
+                ) : undefined}
+                action={
+                  <Space direction="vertical" size={4}>
+                    {selected.regression_flag === 'need_adjust' && (
+                      <>
+                        <Button size="small" type="primary" onClick={startEdit}>按变化修改用例</Button>
+                        <Button size="small" onClick={() => handleRegressionFlag([selected.id], 'adjusted')}>无需调整</Button>
+                      </>
+                    )}
+                    <Button size="small" onClick={() => handleRegressionFlag([selected.id], 'clear')}>无需回归</Button>
+                  </Space>
+                }
+              />
+            )}
             <Descriptions column={1} bordered size="small">
               <Descriptions.Item label="用例ID">{selected.case_id || '-'}</Descriptions.Item>
               <Descriptions.Item label="优先级">
@@ -724,6 +881,23 @@ export default function TestCaseList() {
           </>
         )}
 
+        {selected && editMode && selected.regression_flag === 'need_adjust' && (regCtx?.scenarios.length ?? 0) > 0 && (
+          <Alert
+            type="warning" showIcon style={{ marginBottom: 16 }}
+            message="按以下代码变化调整步骤与预期，保存后改为「需回归」"
+            description={
+              <div style={{ fontSize: 12 }}>
+                {regCtx!.scenarios.filter((s) => s.kind === 'changed').map((s) => (
+                  <div key={s.scenario_id} style={{ marginTop: 4 }}>
+                    <b>{s.scenario}</b>
+                    {s.before && <div style={{ color: '#999' }}>变化前：{s.before}</div>}
+                    {s.after && <div>变化后：{s.after}</div>}
+                  </div>
+                ))}
+              </div>
+            }
+          />
+        )}
         {selected && editMode && (
           <Form form={form} layout="vertical">
             <Form.Item name="title" label="标题" rules={[{ required: true, message: '请输入标题' }]}>
@@ -877,6 +1051,7 @@ export default function TestCaseList() {
                     manual_pass: { label: '手动通过', color: 'gold' },
                     manual_fail: { label: '手动失败', color: 'error' },
                     restore: { label: '恢复', color: 'blue' },
+                    regression: { label: '回归标记', color: 'purple' },
                     purge: { label: '彻底删除', color: 'error' },
                   }
                   const item = map[v] || { label: v, color: 'default' }

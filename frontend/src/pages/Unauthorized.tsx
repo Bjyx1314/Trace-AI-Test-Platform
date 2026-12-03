@@ -1,4 +1,4 @@
-﻿import { Result, Button } from 'antd'
+import { Result, Button } from 'antd'
 
 export default function Unauthorized() {
   return (
@@ -6,7 +6,7 @@ export default function Unauthorized() {
       <Result
         status="403"
         title="未授权访问"
-        subTitle="请通过 external task system 进入测试平台，或联系管理员获取权限。"
+        subTitle="请使用已配置的登录方式进入 TraceAI Test Platform，或联系管理员获取权限。"
         extra={
           <Button type="primary" onClick={() => window.history.back()}>
             返回
