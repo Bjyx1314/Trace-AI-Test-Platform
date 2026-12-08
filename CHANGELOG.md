@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0.0 - 2026-12-03
+## 0.2.0.0 - 2026-12-08
 
 ### 中文
 
@@ -10,7 +10,7 @@
 - 新增可选飞书 OAuth 登录，并将飞书稳定身份映射到已有平台用户；未配置凭据时默认关闭。
 - 新增面向 AI 工具的直接用例导入接口，归属需求名称必填且不要求预先导入需求；单次最多 500 条。
 - 补充需求切片状态汇总、登录后原页面回跳和用例库图表溢出修复。
-- 完成公开仓库去内部化、敏感信息审计、数据库迁移校验、后端测试和前端生产构建。
+- 完成公开仓库去内部化、敏感信息审计、数据库迁移校验、后端测试和前端生产构建；研发效能、质量运营、迭代规划和内部预警等组织专属模块不进入开源版本。
 
 ### English
 
@@ -20,7 +20,7 @@
 - Added optional Feishu OAuth with stable identity mapping to existing platform users; the integration stays disabled until credentials are configured.
 - Added a direct AI testcase import API with a required standalone requirement name and a 500-case batch limit.
 - Added requirement-slice status rollups, post-login return routing, and testcase dashboard overflow fixes.
-- Completed public-repository generalization, secret scanning, migration validation, backend tests, and a production frontend build.
+- Completed public-repository generalization, secret scanning, migration validation, backend tests, and a production frontend build; organization-specific efficiency analytics, quality operations, iteration planning, and internal alerts remain outside the open-source edition.
 
 ## 2026-08-19
 

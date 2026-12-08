@@ -72,7 +72,7 @@ This open-source update syncs the latest platform capabilities and prepares the 
 - Added optional Feishu OAuth with stable mapping to existing platform users; the entry stays hidden until credentials are configured.
 - Added a direct AI testcase import API for tools such as Cursor and Codex; callers only need a requirement name and clearly described scenarios and steps.
 - Fixed testcase dashboard overflow and added requirement status rollups and post-login return routing.
-- Kept organization-specific efficiency analytics, iteration planning, internal alerts, and private business domains outside the open-source edition.
+- Kept organization-specific efficiency analytics, quality operations, iteration planning, internal alerts, and private business domains outside the open-source edition.
 - Completed public-repository generalization, secret scanning, full backend tests, and a production frontend build.
 
 ## Core Modules
@@ -89,6 +89,7 @@ This open-source update syncs the latest platform capabilities and prepares the 
 
 - The open-source edition ships with the minimum runnable feature set so teams can validate the workflow first
 - The repository does not include real requirements, accounts, business data, app packages, or private configurations
+- Organization-specific efficiency analytics, quality operations, iteration planning, and internal alerts are not included in open-source menus, routes, or backend services
 - AI, Sonic, Feishu, external task systems, and automation frameworks are optional integrations rather than startup prerequisites
 - It is best suited for self-hosted internal use and further team-specific extension
 

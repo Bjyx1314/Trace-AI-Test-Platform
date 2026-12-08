@@ -42,5 +42,6 @@ This directory contains the main usage guides, deployment notes, and architectur
 ## 补充说明
 
 - 开源版默认只提供最小可运行能力和通用演示数据，不包含真实业务资产。
+- 研发效能、质量运营、迭代规划和内部预警等组织专属模块不在开源版本中提供。
 - 所有第三方集成默认保持可选接入，不是本地启动前置条件。
 - 如果页面、功能或配置发生明显变化，建议同步更新对应文档和截图。
